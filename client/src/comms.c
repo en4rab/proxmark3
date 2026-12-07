@@ -53,7 +53,12 @@ static size_t comm_raw_len = 0;
 static size_t comm_raw_pos = 0;
 
 // Transmit buffer.
-static PacketCommandOLD txBuffer;
+// OLD frame, followed by zeros that pad it to whole 64 byte USB packets when asked
+static struct {
+    PacketCommandOLD c;
+    uint8_t pad[64 - (sizeof(PacketCommandOLD) % 64)];
+} PACKED txBuffer;
+static size_t txBufferOLDLen;
 static PacketCommandNGRaw txBufferNG;
 static size_t txBufferNGLen;
 static bool txBuffer_pending = false;
@@ -106,14 +111,7 @@ bool WaitForTxIdle(uint32_t ms_timeout) {
     }
 }
 
-// Simple alias to track usages linked to the Bootloader, these commands must not be migrated.
-// - commands sent to enter bootloader mode as we might have to talk to old firmwares
-// - commands sent to the bootloader as it only supports OLD frames (which will always be the case for old BL)
-void SendCommandBL(uint64_t cmd, uint64_t arg0, uint64_t arg1, uint64_t arg2, void *data, size_t len) {
-    SendCommandOLD(cmd, arg0, arg1, arg2, data, len);
-}
-
-void SendCommandOLD(uint64_t cmd, uint64_t arg0, uint64_t arg1, uint64_t arg2, const void *data, size_t len) {
+static void send_command_old(uint64_t cmd, uint64_t arg0, uint64_t arg1, uint64_t arg2, const void *data, size_t len, bool pad) {
 
     PacketCommandOLD c = {CMD_UNKNOWN, {0, 0, 0}, {{0}}};
 
@@ -156,7 +154,8 @@ void SendCommandOLD(uint64_t cmd, uint64_t arg0, uint64_t arg1, uint64_t arg2, c
         pthread_cond_wait(&txBufferSig, &txBufferMutex);
     }
 
-    txBuffer = c;
+    txBuffer.c = c;
+    txBufferOLDLen = pad ? sizeof(txBuffer) : sizeof(PacketCommandOLD);
     txBuffer_pending = true;
 
     // tell communication thread that a new command can be send
@@ -169,6 +168,23 @@ void SendCommandOLD(uint64_t cmd, uint64_t arg0, uint64_t arg1, uint64_t arg2, c
     uart_wakeup();
 
 //__atomic_test_and_set(&txcmd_pending, __ATOMIC_SEQ_CST);
+}
+
+// Simple alias to track usages linked to the Bootloader, these commands must not be migrated.
+// - commands sent to enter bootloader mode as we might have to talk to old firmwares
+// - commands sent to the bootloader as it only supports OLD frames (which will always be the case for old BL)
+void SendCommandBL(uint64_t cmd, uint64_t arg0, uint64_t arg1, uint64_t arg2, void *data, size_t len) {
+    SendCommandOLD(cmd, arg0, arg1, arg2, data, len);
+}
+
+// Same, padded to 576 bytes so that back to back commands never share a USB packet.
+// Only for bootroms with DEVICE_INFO_FLAG_UNDERSTANDS_WRITE_PIPELINE.
+void SendCommandBLPadded(uint64_t cmd, uint64_t arg0, uint64_t arg1, uint64_t arg2, void *data, size_t len) {
+    send_command_old(cmd, arg0, arg1, arg2, data, len, true);
+}
+
+void SendCommandOLD(uint64_t cmd, uint64_t arg0, uint64_t arg1, uint64_t arg2, const void *data, size_t len) {
+    send_command_old(cmd, arg0, arg1, arg2, data, len, false);
 }
 
 void SendCommandNG(uint16_t cmd, uint8_t *data, size_t len) {
@@ -672,7 +688,8 @@ __attribute__((force_align_arg_pointer))
 #ifdef COMMS_DEBUG
                 PrintAndLogEx(NORMAL, "Received ACK, fast TX mode: ignoring other RX till TX");
 #endif
-                while (!txBuffer_pending) {
+                // CloseProxmark() clears run and signals, so a close without a next command ends the wait
+                while ((txBuffer_pending == false) && connection->run) {
                     pthread_cond_wait(&txBufferSig, &txBufferMutex);
                 }
             }
@@ -688,11 +705,11 @@ __attribute__((force_align_arg_pointer))
                 g_conn.last_command = txBufferNG.pre.cmd;
                 txBufferNGLen = 0;
             } else {
-                res = uart_send(sp, (uint8_t *) &txBuffer, sizeof(PacketCommandOLD));
+                res = uart_send(sp, (uint8_t *) &txBuffer, txBufferOLDLen);
                 if (res == PM3_EIO) {
                     commfailed = true;
                 }
-                g_conn.last_command = txBuffer.cmd;
+                g_conn.last_command = txBuffer.c.cmd;
             }
 
             txBuffer_pending = false;
@@ -819,14 +836,26 @@ bool OpenProxmark(pm3_device_t **dev, const char *port, bool wait_for_port, int 
     } else {
         PrintAndLogEx(SUCCESS, "Waiting for Proxmark3 to appear on " _YELLOW_("%s"), port);
         fflush(stdout);
+        // Flasher mode polls serial ports every 100 ms, the countdown still counts 500 ms steps.
+        // Not network ports: each failed connect prints an error.
+        bool net = (strncmp(port, "tcp:", 4) == 0) || (strncmp(port, "udp:", 4) == 0) ||
+                   (strncmp(port, "bt:", 3) == 0) || (strncmp(port, "ble:", 4) == 0);
+        const int polls_per_step = (flash_mode && (net == false)) ? 5 : 1;
         int openCount = 0;
+        int polls = 0;
         PrintAndLogEx(INPLACE, "% 3i", timeout);
         do {
             sp = uart_open(port, speed, false);
-            msleep(500);
-            PrintAndLogEx(INPLACE, "% 3i", timeout - openCount - 1);
+            // flasher mode only waits before a retry, not once the port is open
+            if ((flash_mode == false) || (sp == INVALID_SERIAL_PORT) || (sp == CLAIMED_SERIAL_PORT)) {
+                msleep(500 / polls_per_step);
+            }
+            if ((++polls % polls_per_step) == 0) {
+                PrintAndLogEx(INPLACE, "% 3i", timeout - openCount - 1);
+                openCount++;
+            }
 
-        } while (++openCount < timeout && (sp == INVALID_SERIAL_PORT || sp == CLAIMED_SERIAL_PORT));
+        } while (openCount < timeout && (sp == INVALID_SERIAL_PORT || sp == CLAIMED_SERIAL_PORT));
     }
 
     // check result of uart opening
@@ -999,6 +1028,10 @@ int TestProxmark(pm3_device_t *dev) {
 
 void CloseProxmark(pm3_device_t *dev) {
     dev->g_conn->run = false;
+    // wake the comm thread if it waits for a next command after an ACK (block_after_ACK)
+    pthread_mutex_lock(&txBufferMutex);
+    pthread_cond_signal(&txBufferSig);
+    pthread_mutex_unlock(&txBufferMutex);
 
 #ifdef __BIONIC__
     if (communication_thread != 0) {
@@ -1050,9 +1083,10 @@ static size_t communication_delay(void) {
  * @param len The maximum receive byte size
  * @param ms_timeout the maximum timeout
  * @param show_process print how many bytes are received
+ * @param wait_for_first_data wait without a timeout until data arrives
  * @return the number of received bytes
  */
-size_t WaitForRawDataTimeout(uint8_t *buffer, size_t len, size_t ms_timeout, bool show_process, bool keep_raw_mode) {
+size_t WaitForRawDataTimeout(uint8_t *buffer, size_t len, size_t ms_timeout, bool show_process, bool wait_for_first_data) {
     size_t last_pos = 0;
     uint64_t last_update = 0;
     bool printed_progress = false;
@@ -1076,7 +1110,7 @@ size_t WaitForRawDataTimeout(uint8_t *buffer, size_t len, size_t ms_timeout, boo
 
             // For ms_timeout == -1, pos < len might always be true
             // so user need a spectial way to break this loop
-            if (ms_timeout == (size_t) - 1) {
+            if (ms_timeout == (size_t) - 1 || (wait_for_first_data && pos == 0)) {
                 break;
             }
         }
@@ -1087,7 +1121,7 @@ size_t WaitForRawDataTimeout(uint8_t *buffer, size_t len, size_t ms_timeout, boo
         if (last_pos == pos) {
             uint64_t tmp_clk = __atomic_load_n(&timeout_start_time, __ATOMIC_SEQ_CST);
             // If ms_timeout == -1, the loop can only be breaked by pressing Enter or receiving enough data
-            if ((ms_timeout != (size_t) - 1) && (msclock() - tmp_clk > ms_timeout)) {
+            if ((wait_for_first_data == false || pos) && (ms_timeout != (size_t) - 1) && (msclock() - tmp_clk > ms_timeout)) {
                 break;
             }
         } else {
@@ -1107,19 +1141,12 @@ size_t WaitForRawDataTimeout(uint8_t *buffer, size_t len, size_t ms_timeout, boo
         msleep(10);
     }
 
-    if ((ms_timeout != (size_t) - 1) && (keep_raw_mode == false)) {
+    if (ms_timeout != (size_t) - 1) {
         SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
         msleep(ms_timeout);
     }
 
-    // Caller is about to chain another raw read: keep raw-receive mode
-    // on so the comm thread never drops back into normal framed-packet
-    // parsing in between the two reads. Doing so lets it
-    // misparse in-flight sample bytes as a PacketResponseNG preamble and
-    // corrupts every USB exchange that follows.
-    if (keep_raw_mode == false) {
-        SetCommunicationReceiveMode(false);
-    }
+    SetCommunicationReceiveMode(false);
 
     pos = __atomic_load_n(&comm_raw_pos, __ATOMIC_SEQ_CST);
 
@@ -1210,6 +1237,36 @@ bool WaitForResponse(uint32_t cmd, PacketResponseNG *response) {
     return WaitForResponseTimeoutW(cmd, response, -1, true);
 }
 
+// As WaitForResponseTimeout(), but the timeout does not restart at every packet,
+// so a loop waiting for Enter returns while the device keeps printing
+bool WaitForResponseTimeoutNoExtend(uint32_t cmd, PacketResponseNG *response, size_t ms_timeout) {
+    PacketResponseNG resp;
+    if (response == NULL) {
+        response = &resp;
+    }
+
+    ms_timeout += communication_delay();
+    const uint64_t start = msclock();
+
+    while (IsCommunicationThreadDead() == false) {
+        while (getReply(response)) {
+            if (cmd == CMD_UNKNOWN || response->cmd == cmd) {
+                return true;
+            }
+            if (response->cmd == CMD_WTX && response->length == sizeof(uint16_t)) {
+                uint16_t wtx = response->data.asDwords[0] & 0xFFFF;
+                PrintAndLogEx(DEBUG, "Got Waiting Time eXtension request %i ms", wtx);
+                ms_timeout += wtx;
+            }
+        }
+        if (msclock() - start > ms_timeout) {
+            break;
+        }
+        xyield(); // just to avoid CPU busy loop
+    }
+    return false;
+}
+
 // The device allocates the emulator memory on first use, and the trace of an
 // earlier command can leave no room for it
 void PrintEmulatorAllocError(int status) {
@@ -1229,6 +1286,40 @@ int WaitForEmulatorWrite(uint32_t cmd) {
     }
     PrintEmulatorAllocError(resp.status);
     return resp.status;
+}
+
+// Stops a simulation the device still runs. The device ends it with a last
+// reply, which the next command waiting for that reply would take for its own
+int StopSimulation(uint32_t cmd, PacketResponseNG *response) {
+    SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
+    PrintAndLogEx(INFO, "Waiting for the device to stop the simulation...");
+    if (WaitForResponseTimeoutW(cmd, response, 3000, false) == false) {
+        PrintAndLogEx(WARNING, "No simulation stop response");
+        return PM3_ETIMEOUT;
+    }
+    return PM3_SUCCESS;
+}
+
+// Stays until the device ends a simulation, <Enter> stops it.
+// Returns the status of the device's end reply
+int WaitForSimulation(uint32_t cmd, PacketResponseNG *response) {
+    for (;;) {
+        if (WaitForResponseTimeoutNoExtend(cmd, response, 100)) {
+            return response->status;
+        }
+
+        if (IsCommunicationThreadDead()) {
+            return PM3_EIO;
+        }
+
+        if (kbd_enter_pressed()) {
+            int res = StopSimulation(cmd, response);
+            if (res != PM3_SUCCESS) {
+                return res;
+            }
+            return response->status;
+        }
+    }
 }
 
 /**

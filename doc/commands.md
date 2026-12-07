@@ -383,7 +383,7 @@ Check column "offline" for their availability.
 |`hf felica auth2        `|N       |`allow a card to authenticate a Reader/Writer. Complete mutual authentication`
 |`hf felica rqspecver    `|N       |`acquire the version of card OS.`
 |`hf felica resetmode    `|N       |`reset Mode to Mode 0.`
-|`hf felica litesim      `|N       |`Emulating ISO/18092 FeliCa Lite tag`
+|`hf felica litesim      `|N       |`Emulate empty NDEF FeliCa Lite-S tag`
 |`hf felica liteauth     `|N       |`authenticate a card.`
 |`hf felica litedump     `|N       |`Wait for and try dumping FelicaLite`
 
@@ -1056,6 +1056,7 @@ Check column "offline" for their availability.
 |`hw ping                `|N       |`Test if the Proxmark3 is responsive`
 |`hw powersave           `|Y       |`Enable/disable the PM5 power-save idle`
 |`hw readmem             `|N       |`Read from MCU flash`
+|`hw rtttl               `|Y       |`Play an RTTTL string or file on the PM5 buzzer`
 |`hw reset               `|N       |`Reset the device`
 |`hw setlfdivisor        `|N       |`Drive LF antenna at 12MHz / (divisor + 1)`
 |`hw sethfthresh         `|N       |`Set thresholds in HF/14a mode`
@@ -1079,7 +1080,7 @@ Check column "offline" for their availability.
 |`hw bwm powersave       `|N       |`Show/set the BWM power-save switch (DFS, light sleep, slow adv)`
 |`hw bwm setcap          `|N       |`Set fuel-gauge design capacity (run once after battery change)`
 |`hw bwm upgrade         `|N       |`Reflash BWM (ESP32) firmware over the BWM link, no header`
-|`hw bwm vchg            `|N       |`Set charger charge-voltage target (default 4100 mV)`
+|`hw bwm vchg            `|N       |`Set charger charge-voltage target (default 4200 mV)`
 |`hw bwm wifi            `|N       |`Bring up WiFi (STA + TCP server) for a tcp: connection`
 |`hw bwm wifipower       `|N       |`WiFi fully off, or the modem power-save type (none/min/max)`
 
@@ -1097,6 +1098,58 @@ Check column "offline" for their availability.
 |`hw bwm ble pairing     `|N       |`Require pairing with a passkey, set the passkey`
 |`hw bwm ble forget      `|N       |`Remove bonded devices`
 |`hw bwm ble txpower     `|N       |`Set advertising / connection TX power`
+
+
+### hw pm5
+
+ { PM5 (ICSD USB host CDC) commands... }
+
+|command                  |offline |description
+|-------                  |------- |-----------
+|`hw pm5 help            `|Y       |`This help`
+
+
+### hw pm5 icsd
+
+ { ICSD (USB host CDC) commands... }
+
+|command                  |offline |description
+|-------                  |------- |-----------
+|`hw pm5 icsd help       `|Y       |`This help`
+|`hw pm5 icsd init       `|Y       |`Force CEP into USB host CDC mode`
+|`hw pm5 icsd who        `|Y       |`Identify the device (sends "Who")`
+|`hw pm5 icsd rd         `|Y       |`Read a card frame (sends "RD")`
+|`hw pm5 icsd status     `|Y       |`Query device status (sends "STATUS")`
+|`hw pm5 icsd dump       `|Y       |`Dump a slot (sends "DUMP <slot>")`
+|`hw pm5 icsd clear      `|Y       |`Clear device state (sends "CLEAR")`
+|`hw pm5 icsd mode       `|Y       |`Set mode (sends "MODE <bridge|sniff>")`
+|`hw pm5 icsd timeout    `|Y       |`Set device timeout (sends "TIMEOUT <ms>")`
+|`hw pm5 icsd bits       `|Y       |`Query bit config (sends "BITS")`
+|`hw pm5 icsd brute      `|Y       |`Start brute force (sends "BRUTE")`
+|`hw pm5 icsd raw        `|Y       |`Send an arbitrary command string`
+
+
+### hw cep
+
+ { CEP (Type-C Extended Port) commands... }
+
+|command                  |offline |description
+|-------                  |------- |-----------
+|`hw cep help            `|Y       |`This help`
+
+
+### hw cep logic
+
+ { CEP bus logic logger: start/stop/status/fetch (PLATFORM_EXTRAS=CEPLOGIC) }
+
+|command                  |offline |description
+|-------                  |------- |-----------
+|`hw cep logic help      `|Y       |`This help`
+|`hw cep logic start     `|N       |`Start recording CEP bus traffic`
+|`hw cep logic stop      `|N       |`Stop recording`
+|`hw cep logic clear     `|N       |`Stop and discard the captured trace`
+|`hw cep logic status    `|N       |`Show recorder state (running/entries/overflow)`
+|`hw cep logic fetch     `|N       |`Pull the trace, as a VCD file and/or a plot`
 
 
 ### lf
@@ -1465,6 +1518,7 @@ Check column "offline" for their availability.
 |`lf nedap help          `|Y       |`This help`
 |`lf nedap demod         `|Y       |`demodulate Nedap tag from the GraphBuffer`
 |`lf nedap reader        `|N       |`attempt to read and extract tag data`
+|`lf nedap auth          `|N       |`authenticate a Nedap XS tag`
 |`lf nedap clone         `|N       |`clone Nedap tag to T55x7, Q5/T5555 or EM4305/4469`
 |`lf nedap sim           `|N       |`simulate Nedap tag`
 
@@ -1598,7 +1652,7 @@ Check column "offline" for their availability.
 |`lf t55xx deviceconfig  `|N       |`Set/Get T55XX device configuration`
 |`lf t55xx dump          `|N       |`Dump T55xx card Page 0 block 0-7`
 |`lf t55xx info          `|Y       |`Show T55x7 configuration data (page 0/ blk 0)`
-|`lf t55xx p1detect      `|N       |`Try detecting if this is a t55xx tag by reading page 1`
+|`lf t55xx p1detect      `|Y       |`Try detecting if this is a t55xx tag by reading page 1`
 |`lf t55xx read          `|N       |`Read T55xx block data`
 |`lf t55xx resetread     `|N       |`Send Reset Cmd then lf read the stream to attempt to identify the start`
 |`lf t55xx restore       `|N       |`Restore T55xx card Page 0 / Page 1 blocks`
@@ -1874,7 +1928,7 @@ Check column "offline" for their availability.
 |`smart pps              `|N       |`Run an ISO 7816-3 PPS exchange`
 |`smart reader           `|N       |`Act like an IS07816 reader`
 |`smart raw              `|N       |`Send raw hex data to tag`
-|`smart upgrade          `|Y       |`Upgrade sim module firmware`
+|`smart upgrade          `|N       |`Upgrade sim module firmware`
 |`smart setclock         `|N       |`Set clock speed`
 
 

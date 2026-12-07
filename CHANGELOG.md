@@ -3,654 +3,287 @@ All notable changes to this project will be documented in this file.
 This project uses the changelog in accordance with [keepchangelog](http://keepachangelog.com/). Please use this to write notable changes, which is not the same as git commit log...
 
 ## [unreleased][unreleased]
-
-### Added
- - **`lf xhorse dump` now dumps an XT14D** - its 80 real pages `0x00`-`0x4F`, in one session,
-   annotated with what is known to live where. That is the whole chip: the address map has been
-   measured on hardware (docs/xt14d.md SS7) and the address bus turns out to be 7 bits, so
-   `0x80`-`0xFF` is an exact alias of `0x00`-`0x7F` on read **and** on write, while `0x50`-`0x7F`
-   is not backed by storage at all. The dead region is invisible to a read - it answers with a
-   CRC-valid `00000000`, indistinguishable from real zeroed storage - and only a write tells it
-   apart, by ACKing with `5AA5` and then not retaining the value. So the chip is 80 x 16 bits =
-   160 bytes, and `dump` stops at `0x4F` rather than listing 176 further values that are either a
-   duplicate or a fiction. `tools/fw_harness/` gained a second simulated XT14D that reproduces the
-   measured map, page contents included, alongside the existing stress profile.
- - **XT14D support in `lf xhorse info`, `read` and `write`** (docs/xt14d.md). A third channel-A
-   super-chip family, decoded from six VVDI captures: it answers `XHORSE` with `4005`+CRC-8 instead
-   of `5AA5`, takes an 8-bit `E7` seed query answered with `[seed16][crc8 ^ 0x6F]`, and uses the
-   same 16-bit Fibonacci LFSR with `seed = bitrev16(reply) ^ 0xA8A4`. Its page I/O is not the
-   XT27A's `op,~op`: it is byte-oriented `4B <addr>` / `5A <addr><data32><crc8>` in 16/40/56-bit
-   frames with a CRC-8 over the **plaintext** that covers the opcode and address, and a session
-   ends with a plaintext `F0`. The keystream engine now runs a bit at a time to carry those frame
-   lengths, producing exactly what it did before for the XT27A and XT136.
-   A page address is a whole byte, so `-p` takes 0..255 on one. `read` marks each page: a value
-   when a read passed its CRC-8, `?` when the chip answered but no read passed, and `-` when it
-   did not answer at all. A page the chip ignores also ends the session, so `read` closes it and
-   opens a fresh one for the next page, over as many sessions as the range needs. `configure` and
-   `reset` refuse an XT14D and touch nothing, before the EM-recovery bursts, whose effect on one
-   is unknown.
-   Exercised offline by `tools/fw_harness/` against a simulated XT14D whose address space is part
-   real, part aliasing and part dead.
- - **A chip blanked to 7935 can be freed again** (docs/xt57b-fullread.md SS12.11). A sniff of the
-   VVDI resetting one (`data/traces/xt57b/xhorse-XT57b-reset-from-7935.pm3`) shows it is the same
-   kind of back door the EM types have, with a **third word**: 58 gaps over 58.3 ms, cells of one,
-   two or three 512 us units (65/129/193 T0), sent 18.76 ms after power-up, over the chip's own
-   broadcast rather than before or after it. The word is
-   `011120112011111112011201112011201210121011120112020202020`. One burst frees the chip and it
-   stays free across later power cycles. `tools/analysis/burst7935.py` re-derives it from the
-   trace and decodes it.
-   `lf xhorse xt57 reset` now sends the "erase" word and then this one when `--word` is not given,
-   because a stuck chip cannot be asked what it is emulating; `--word 7935` sends only this one.
-   Verified end to end twice on an XT57B: wipe, deaf, `reset`, `restore`, `lf hitag info` shows
-   the UID again - 17 s on the default path.
- - **`lf xhorse info` / `lf xhorse dump` take `--probe <a|b>`, and the VVDI's two ID8A probe words
-   turn out to do different things** (docs/implementation-plan.md Updates 31-32,
-   docs/xt57b-fullread.md SS12.4). A chip set to ID8A answers no handshake at any power-up delay,
-   so a read reports it as not found; the only thing that reaches it is the VVDI's TI-style probe.
-   `--probe b` sends the word the firmware already used, from a read instead of only from
-   reset/configure, trading the chip's type byte for a dump. `--probe a` sends the VVDI's *other*
-   word - the one it sends twice first - and then puts `XHORSE` to the chip, which the VVDI never
-   does: after word A it only ever tries `XMICRO`, which an ID8A chip ignores in any state.
-   Hardware, on an XT27A set to ID8A: word A **does** open a session (timing 3, 4R echo `41be`),
-   but bank-1 0x3C then reads **0x00** where word B leaves **0x36** - three runs each against a
-   `configure` that had just verified 0x8A. So word A is not a non-destructive read, and the two
-   words are not interchangeable wake patterns: they carry different payloads. `--probe b` stays
-   the one to use (0x36 is a valid type, 0x00 is not), and reads send no probe by default.
- - **`--probe-word` / `--probe-type`, and the ID8A probe word turns out to be parity-checked**
-   (docs/implementation-plan.md Updates 33-34, docs/xt57b-fullread.md SS12.4). Aligning words A and
-   B against their known outcomes gives one candidate - bits 17..24 read 0x36 in B and 0x00 in A,
-   the two type bytes exactly - but nothing in the traces can confirm it, so `lf xhorse info|dump`
-   gained `--probe-word <98 S/L>` to send an arbitrary word and `--probe-type <hex>` to rewrite
-   just those eight symbols of word B. `--probe-type 36` rebuilds word B to the symbol and opens
-   the chip, as the control. The candidate is **falsified**: rewriting bits 17..24 makes the chip
-   ignore the word rather than write the byte. `tools/analysis/probe8a_sweep.py` then swept all 98
-   single-symbol flips against hardware (`data/probe8a-sweep.jsonl`): **97 are refused**, including
-   every flip inside the long run of S - so none of the word is padding - and the one exception is
-   symbol 5, which is accepted and leaves the type byte at 0x00. One rule covers every point:
-   the check is on the symbol values rather than timing - A and B differ in total duration and both
-   work - and 0x00 is just "passed the check but is not word B" (word A and B-with-symbol-5-flipped
-   both land there) while 0x36 is what word B writes. `--flips` then takes arbitrary flip sets, and 52 more
-   points (`data/probe8a-pairs.jsonl`, `-pos5`, `-cut`, `-header`) first rule out a checksum - six
-   different double flips away from symbol 5 are refused, which any equal-weight checksum would
-   wave through, while 5+40 and 5+60 are accepted - and then give the structure: **the chip reads
-   thirteen of the 98 symbols.** Symbols 0..14 are a fixed preamble, ignoring symbols 5 and 9
-   inside it; symbol 5 is a one-bit command selector. With `L` there the header alone is acted on
-   and symbols 15..97 are ignored outright (the header with the tail all `S`, and with it all `L`,
-   are both accepted); with `S` there the 83 remaining symbols are a payload and exactly two are
-   accepted, word A's tail and word B's tail, with no tolerance anywhere in them - which is why
-   replay is the only way in. The rule reproduces all 151 hardware points over 142 distinct words:
-   21 of them open the chip and leave 0x00, and exactly one leaves 0x36, which is word B. A
-   rejected word leaves the chip untouched and deaf, and every accepted word leaves bank 0
-   byte-identical - the emulated type byte is the only casualty.
- - **The ID8A probe analysed: three words in one code, none of which decode**
-   (docs/xt57b-fullread.md SS12.4, `tools/analysis/probe8a.py`). The TI-style command the VVDI
-   must send before it can open a session with a chip set to ID8A is a binary pulse-distance code
-   - constant ~184 us gap, intervals of 416 us (S) or 536 us (L) - and the gap width carries
-   nothing, so `xh_id8a_probe` is 98 bits. Its envelope is TI half-duplex: the 50.04 ms charge is
-   exactly the 50 ms Proxmark's own `WriteTItag` uses, and the long field-off afterwards is when
-   an HDX tag answers. New: the VVDI sends **three** words in this code, not one. An 18-symbol
-   word opens both captures and is also the entire XT136 reset preamble (`xt136.md` SS4.2); then a
-   second 98-symbol word goes out twice, each time followed by an XMICRO that gets no answer; then
-   the stored word six times, after which XHORSE reaches the chip - the same first-word /
-   last-word shape as the Megamos family. The second word is now written down for the first time
-   (Update 29 named it only "probe variant A"). None of the three decodes: no ASCII under any
-   expansion of S/L into 0-3 bits, no CRC-16 across 27,888 framings per word, not TI's write
-   encoding, and no all-zero address field. All are fixed constants, identical across every
-   capture, so they are not DST challenges - which is why replaying them works.
- - **The 7935 back-door word decoded: it is a PCF7931 password frame** (docs/xt57b-fullread.md
-   SS12.11). Unlike the other two words it is not an opaque constant. The PCF7931 reader downlink
-   is pulse-position - a 128 T0 bit cell with one gap in it, at 34 T0 for a `1` and 98 T0 for a
-   `0` (`armsrc/pcf7931.c`) - so gap to gap gives 64, 128 or 192, which is the measured 65, 129,
-   193. The model predicts that the two transition symbols must strictly alternate, and across 29
-   of them they do, without exception. That makes the 57 symbols 58 bits, which is exactly
-   PCF7931's `1 password-indication bit + 56-bit password + 1 programming-mode bit` - and then the
-   frame stops, with none of the address, data or parity bits a write would carry. So the VVDI is
-   not writing anything; it presents a magic password, `10 01 22 44 66 88 AA` read LSB-first per
-   byte, to a PCF7935 - the part the chip has been told to be. Polarity and byte framing each
-   carry a caveat, documented in SS12.11; the firmware replays the measured symbols, so nothing
-   about what goes on air changes.
- - **Why the Megamos word does not decode** (docs/xt57b-fullread.md SS12.4), re-measured from the
-   trace rather than from the stored constant. Its gaps are constant and the on-time carries the
-   symbol: cells of 33, 63 and 95 T0, i.e. one to three periods of ~32 T0, which is the EM4x70
-   reader link. Expanded on that rule the 46 symbols give 74 bits, and there it fails - the
-   command nibble reads `1100`, which is none of the six EM4x70 commands, and 74 matches no
-   EM4x70 frame length (6, 36, 70, 97). The pulse-position reading that works for the 7935 word is
-   ruled out outright: 18 repeats among 28 transition symbols. Also noted there: the shorter
-   bursts in the same captures (49 gaps, 8.9 ms) are not a third word but the ASCII probe
-   `XMICRO`, and the 33-gap ones are session frames.
- - **181 exchanges of XMICRO keystream at nonce `CDB9AE8C`**, up from 23
-   (docs/xt57b-fullread.md SS12.9). The long session in `vvdi-xt157b-set-id33.pm3` turned out to
-   run at `CDB9AE8C` itself, not at the nonce the docs named, and its first 23 exchanges match the
-   table already in hand - so its later indices were reachable by the method that gave the first
-   ones. The recorded wire bytes fix `k0(i) & 0xF8` at every index because the plaintext opcode
-   family follows from the frame length; sending `(k0 & 0xF8) ^ x` is then always a read, and
-   sweeping `x` over 0..7 solves for the low three bits of `k0(i)` and for `K(i)` against the
-   eight known words of the block the session starts in. 181 of 184 indices solved, none
-   ambiguous, all 23 previously known reproduced exactly. Table in
-   `data/traces/xt57b/keystream/cdb9ae8c.txt`.
- - `lf xhorse xt57 set -t 7935` - the ID33 / ID40..ID44 personality, which decrypting that session
-   shows is **not an image write but a wipe**: `7F` page 4 `<- 00000035`, then all ten addresses of
-   the emulated store filled (`5A5A0000`, `5A5A5A5A`, `00000000`, with `5A5A0707` at one slot).
-   182 exchanges do not fit one call - 560 script bytes and 64 responses per reply - so the
-   builder emits chunk marks and the runner splits the plan into five sessions at the same
-   power-up delay. 84 of 84 writes read back and verified on an XT57B.
-   **It needs `--wipe`**, because it overwrites the factory tables at addresses `00`, `01`, `03`,
-   `04`, `08` and `09` and nothing puts them back - not `lf xhorse xt57 restore`, and not the
-   VVDI's own reset, whose write session is seven configuration writes rather than an image. The
-   chip also goes deaf to XMICRO afterwards, but that part is recoverable (SS12.11); reading the
-   ten addresses first, 90 read-only exchanges in one session, is the only way to keep them.
- - **The whole emulated store is channel A's two banks.** Addresses `00`-`07` of the XMICRO
-   session are bank 0's pages `0x00`-`0x3F` and `08`-`09` are bank 1's `0x00`-`0x0F`, matching
-   `xh_recipe()`'s `XHORSE_R_7935` case page for page including the odd one at `0x1F`. SS12.8 had
-   shown this for the image block; it holds for the whole store.
- - `lf xhorse xt57 reset` takes `--at`, `--step`, `-n`, `--probe`, `--on` and `--word`, so the
-   burst can be walked over a frame as long as the emulated type makes it - the default +-640 us
-   suits ID11's 256 us frame, and the 7935 word steps 128 us so 32 positions walk one whole
-   4096 us frame.
- - `lf xhorse xt57 nonce` takes `--powerup` (set the field-on delay while another gap is swept)
-   and `--presson` (send the select even when the identify went unanswered).
- - `lf xhorse xt57 set` - **set which transponder an XT57B emulates**, the channel-B counterpart of
-   `lf xhorse configure` (docs/xt57b-fullread.md SS12.8). Takes `-t <type>` and `-u <uid>`, builds
-   the VVDI's own set session from a recovered keystream rather than replaying it, and reads every
-   write back. Types: `ID46`/`7936`/`7937`/`7946` (4-byte UID, 21 exchanges), `ID11`/`ID12`
-   (8-byte, 23) and `ID13` (5-byte, 23). Anything else is refused with its reason - `7935` wipes
-   64 pages, `ID48` needs 16, the Texas family writes bank 1 - none of which fit the 23 exchanges
-   of keystream recovered at the time. (`7935` was added once the keystream reached 181; see the
-   entry above.)
-   The decrypted set captures show the session is **the reset's two halves in the other order**:
-   the eleven-exchange `7F` config block, identical but for the type byte, and the block `00`
-   image, one write and one read-back per page. A broadcast type gets the image first, which is
-   what the VVDI does. The ID11 session never selects a block before its first write, so a session
-   starts on block `00`.
-   **The image block is the channel-A bank 0.** The ID11 half writes pages `2, 1, 4, 3, 0` - the
-   same pages in the same order as `xh_recipe()`'s ID11 case, derived from XT27A captures that
-   know nothing about XMICRO - and the ID46 half is that function's HITAG2 case. So `xh_bitrev8()`,
-   `xh_pack_em8()` and `xh_id13_stream()` move from `armsrc/xhorse.c` to `include/xhorse.h` and
-   both channels build their images with the same code.
-   Measured on an XT57B, every write read back and compared: `-t 7946 -u DE269A2F` 8/8, then
-   `lf search` -> `PCF 7946` / `DE269A2F`; `-t ID13 -u 20471BB01B` 9/9, then `lf em 410x reader`
-   -> `04E2D80DD8`; `-t ID11` and `-t ID12` 9/9 each, both broadcasting stable UID-derived
-   patterns that differ between the types. `lf xhorse xt57 reset` + `restore` recovers from each.
- - **ID13's `--uid` is not the ID a reader sees.** `-t ID13 -u 20471BB01B` writes the four words
-   `docs/xt27a-datasheet.md` SS11.4 records from the VVDI's own captures for that UID, and on air
-   it reads as EM410x `04E2D80DD8` - the per-byte bit-reverse. Feeding `04E2D80DD8` in gives
-   `20471BB01B` on air. The encoding bit-reverses each byte going in, so the VVDI's user-ID field
-   and the EM410x ID are bit-reverses of each other. Both `set` and `configure` keep the VVDI's
-   convention so they agree; the help text now says so. This is the air side of SS11.4, which had
-   only ever been checked against the on-chip words.
- - **Retraction: writing a broadcast type byte does not kill the session that writes it.** The
-   previous entry said the chip "stops answering in the middle of the session that wrote it".
-   A built set session reads back all four writes that follow `7F` page 4 `<- 01F0008C`, so the
-   chip answers XMICRO to the end; it is only from the **next power-up** that it talks first and
-   goes quiet. The replay that suggested otherwise was failing for some other reason. What stands
-   unchanged: the type byte is the whole arming mechanism, and the burst rewrites it.
- - **Nonces are not equally reachable, and `restore` was pinned to a bad one.** The nonce a
-   power-up delay lands on drifts by a bit either way, so some sit on a plateau and some are hit
-   only now and then: stepping 2 us across 119500-119738, `CDB9AE8C` holds for about 10 us while
-   `6DCD7463` is interleaved with both its neighbours and turns up in roughly one sample in forty.
-   A session that misses its nonce silently does nothing, and `restore` - pinned to `6DCD7463`
-   because that is the nonce the VVDI's reset was recorded at - failed one run in three. Since a
-   built session is not tied to the nonce it was recorded at, `set` and `restore` now try each
-   recovered nonce in turn and run at the first one they land on, and both search with a 2 us step
-   instead of 8. `restore` keeps its behaviour otherwise and is now `set -t 7936` internally.
-
- - **What arms an XT57B emulation is the type byte, and nothing else** (docs/xt57b-fullread.md
-   SS12.7), from decrypting the VVDI's "set transponder" sessions. `vvdi-xt157b-set-id11-*.pm3`
-   runs under nonce `CDB9AE8C`, whose keystream SS4 already gives, so it decrypts directly: it
-   writes the emulated image to block `00` first, then `7F` page 4 `<- 01F0008C`, page 5
-   `<- 00000049`, page 6 `<- 0000C900` then `00000000` - the same `7F` writes the reset makes,
-   differing only in the type byte (`8C` = ID11, `36` = 7936/ID46).
-   Measured by replaying that session onto a chip: writing `7F` page 4 with a broadcast code
-   **arms the emulation** - the VVDI writes the image first and the type word last, and the reset
-   can safely write its non-broadcast `0x36` first. (This entry originally said the chip stops
-   answering in the middle of the session that wrote it; see the retraction above - it answers to
-   the end and goes quiet from the next power-up.) And the `erase` burst **rewrites that
-   byte**: a chip armed with `01F0008C` reads back `01F00046` after `lf xhorse xt57 reset`, with
-   the emulated image untouched. So `erase` clears the type selection, not the memory.
-   **Retracts** the previous entry's conclusion that the enable was not among the pages the reset
-   writes. That test wrote back values read off the chip *after* the burst had neutralised them:
-   `01F00046` is not ID13's configuration, it is what the burst leaves behind - `0x46` is **7946**,
-   which does not talk first, while ID11, ID12 and ID13 all share `0x8C`.
- - `0x33`, a fifth opcode, and a **negative result** on it. It is the only command that appears in
-   a set-to-ID11 session and not in a set-to-ID46 one (index 23, after the `7F` terminator), which
-   made it the obvious arming candidate; replaying the set session without it arms the chip just
-   the same, so it is not. Found by extending the `CDB9AE8C` keystream past index 20 - 21 `k0 3C`
-   / `K FEB31762`, 22 `82`/`60694C6A`, 23 `2C`/`91130817` - giving plaintexts `06`, `7F`, `33`.
- - **Full cycle tested end to end**: a chip set to ID11 by replaying the VVDI's set session stops
-   answering XMICRO; `lf xhorse xt57 reset` frees it (via the sweep, -160 us off the VVDI's
-   offset); `lf xhorse xt57 restore` puts back `01F00036` and the factory image; `lf search` then
-   reports `PCF 7936` / `Hitag 2` with the UID written.
-
- - `lf xhorse xt57 restore` - **rewrite an XT57B's factory ID46 personality**, the half of the
-   VVDI's reset that `lf xhorse xt57 reset` does not do. This is the first command in the project
-   that writes to a chip.
-   The frames are **generated, not replayed**: each is built from its plaintext opcode and value,
-   XORed with the recovered `k0(i)`/`K(i)` for nonce `6DCD7463`, with the CRC-8 taken over the
-   resulting ciphertext (SS5). That is what lets `--uid` choose the emulated UID while every other
-   write keeps the VVDI's value; with no `--uid` one is generated, as the VVDI does.
-   The keystream is nonce-specific, so the session must land on `6DCD7463`, and the power-up delay
-   that produces it differs per chip (119322 us on tag C, 119536-119544 on tag I). The command
-   searches for the nonce first, then runs the script at the delay that found it; `--base` and
-   `--span` narrow the search. Each write carries the VVDI's own read-back, with an explicit
-   2000 T0 gap for the ~16 ms programming time, and the command decrypts and compares it, so it
-   reports what is on the chip rather than what it sent.
-   **Tested end to end** on tag I, configured to ID13 and freed: `7F` page 4 `01F00046` ->
-   `01F00036` (type byte 46 -> 36, ID13 -> ID46), page 5 `0000004B` -> `00000049`, block `00`
-   pages 0-3 -> UID + `MIKRON` + HITAG2 config. All 8 read-backs matched, a second session under a
-   *different* nonce and keystream (`CDB9AE8C`) confirmed the same values independently, and the
-   chip then answered `lf hitag info` as a HITAG2 with the UID written - with a pinned UID
-   (`37786F1F`) and with a generated one (`7CD3F292`).
-   It runs backwards too - see the next entry, which **retracts** an earlier claim here that it
-   did not.
-
- - **All three sessions of the XT57B reset are decrypted**, in all three traces
-   (docs/xt57b-fullread.md SS12.6). The reset makes three sessions, not one: a one-frame probe, a
-   session that reads the chip's identity, and the session that writes.
-   Session 2 runs under a second nonce, **`36E6BA31`** (answer `C64A3095`, reply
-   `703C397FC27ADBF5`, stream offset 38), whose keystream is recovered for indices 1-20 by the
-   same method. It selects address `7E` and reads pages 4-7, then selects `21` and reads page 7 -
-   i.e. the VVDI reads the three identity words before it writes anything. The select echo bytes
-   decrypt to `7E` and `21`, matching the command bytes, which is an independent check that did
-   not go into the solve.
-   The identity words read there, `59A41534 4146EDE2 99A9011D`, are **tag I's**, so the reset
-   captures are tag I being recovered - the chip SS11 recorded as configured and then reset.
- - **A fourth opcode, `7F`** (docs/xt57b-fullread.md SS5, SS12.6). It ends every one of the three
-   sessions, under two different nonces and with three different wire bytes (`4C`, `68`, `A0`),
-   takes no operand and is never acknowledged. Finding it needed a different method, since with no
-   reply and no opcode family the trace pins nothing: fill the earlier indices with real reads and
-   try all 32 values of `k0(i) & 0xF8` at the index in question - exactly one makes it a valid
-   read and draws a reply.
- - **The emulated UID is generated fresh for each reset.** The three traces write `37786F1F`,
-   `A5F9191A` and `FAF72412` to block `00` page 0 while everything else they write is identical,
-   so it is neither a fixed factory default nor the chip's own identity (tag I's dump has
-   `A50B2310` there). Noted in SS12.5, which previously implied a fixed default.
-   The id12 trace puts the two nonces on the opposite sessions from id11 and id13, so its writes
-   decrypt under the *other* keystream to the same plaintext - the strongest available check that
-   the recovery is right.
-
- - **The XT57B reset's writes are decrypted** (docs/xt57b-fullread.md SS12.5), closing the last
-   open item on the reset. There are **8** of them, not the 11 an earlier draft counted, under
-   session nonce `6DCD7463`.
-   The keystream fell out without any guessing: the trace itself pins `k0(i) & 0xF8` at every
-   index, because a read's plaintext opcode is `00000AAA`, a write's `10000AAA` and a select's
-   `11011SSS`. A byte carrying those five bits therefore decrypts to *some* valid page read at
-   that index whatever its low three bits are, so sweeping the low three bits across eight
-   sessions gives eight replies per index; matching them against pages 0-7 read under `CDB9AE8C`
-   (the known keystream) solves the low three bits of `k0(i)` and all 32 bits of `K(i)`. All 20
-   indices resolved uniquely. Read-only throughout - every frame sent was an 8-bit read.
-   Checks: all 20 frames decrypt to correctly formed opcodes of their own family, and all 8
-   write/read-back pairs name the same page.
-   What the reset writes: `7F` page 4 <- `01F00036` (low byte `36` = the ID46/7936 type byte),
-   `7F` page 5 <- `00000049` (the constant SS11.3 found in every used chip and could not explain -
-   so it is written by the reset, not a serial), `7F` page 6 <- `0000C900` then `00000000`, and
-   block `00` pages 0-3 <- `37786F1F 4D494B52 00004F4E 06AA4854`. The last three are ASCII
-   `MIKRON` plus the HITAG2 config word and are byte-identical to what an XT27A carries after
-   `lf xhorse reset`, so the factory ID46 image is shared across the two families.
-   This turns SS11's before/after inference into measurement.
-   Tools: `data/traces/xt57b/nonce-captures/ks6dcd7463-{step1,step2,solve,decrypt}.py`.
- - `lf xhorse xt57 nonce` - nonce `6DCD7463` added to the known table (answer `519F0319`, reply
-   `6B6E92C691C91277`) and `xt57_stream` extended by 3 bits to 71. It is the reset session's
-   nonce and sits at stream offset 39, immediately after `CDB9AE8C`; the client now reports
-   "reply matches" for it. Reachable on the bench at powerup 119544 us with `--off 45000`.
-
-### Fixed
- - The back-door burst emitter accumulated every edge against one 16-bit precision-counter
-   reference, which is fine for the 16 ms "erase" word and the 19.6 ms Megamos one but overflows
-   on the 58.3 ms 7935 word (7290 T0 = 87,480 ticks). It now rebases the reference every 4000 T0,
-   which is exact modular arithmetic and leaves the two short words' timing unchanged.
- - `docs/xt57b-fullread.md` SS12.10 concluded that a chip blanked to 7935 could not be brought
-   back, and that the burst's phase was not what was missing. The second half was right and the
-   first was wrong for the same reason: the word was. SS12.11 has the trace and the recovery, and
-   SS12.10 is kept as the record of what a wrong word costs.
- - `lf xhorse xt57 nonce` reported an XMICRO ack for **any** 16 demodulated bits. A chip emulating
-   a talk-first type modulates all the way through the window and reads back as `5555`, which
-   looked like a healthy handshake at delays where nothing was listening. The flag now means the
-   `5AA5` ack and the table prints what came back instead.
- - `docs/xt57b-fullread.md` SS12.8 said the long `set-id33` session was "183 exchanges under nonce
-   `1FF1A845`, for which nothing is recovered". `1FF1A845` is an answer, not a nonce; the session
-   is 184 reader frames at `CDB9AE8C`; and 23 exchanges of its keystream were already in hand.
- - `docs/xt57b-fullread.md` SS5 - **the write frame's CRC-8 is over the ciphertext, not the
-   plaintext**. Poly `0x07`, init 0, computed over the five encrypted bytes, so it verifies on the
-   wire without the key: all eight writes in SS12.5 check that way and none checks the other way.
-   SS5 had described it as a CRC over the plaintext, which was inference from a frame this project
-   had never sent. Also noted there: the 40-bit keystream block covers the opcode and four data
-   bytes exactly, with the CRC outside it, so a write is the one command that uses the whole block.
- - `docs/xt57b-fullread.md` SS4 - **retracted: there is no 20-exchange limit.** An earlier entry
-   here claimed the session supplies exactly 20 keystream blocks, because the trace's 21st frame
-   drew no reply and a 21-frame probe stopped at 20. Both observations have a different cause:
-   frame 21 is the `7F` command (SS12.6), which never draws a reply, so the probe byte built for
-   it was not a read either. The right byte gets an answer at index 21 at once, and index 21's
-   keystream is now in SS12.5's table. SS4's table stopping at 20 is how far it was measured, not
-   a limit of the chip.
- - `lf xhorse xt57 reset` - **free an XT57B stuck emulating a broadcast transponder type**. Such a
-   chip transmits continuously and answers nothing on XMICRO, so none of the other xt57 commands
-   reach it; there was no recovery for it at all before. Sends the VVDI's exit-emulation
-   choreography, measured from `xhorse-XT57b-reset-from-id11/-id12/-id13.pm3` and identical in all
-   three (docs/xt57b-fullread.md SS12.1): two rounds of four downlink bursts, each in its own
-   power cycle (field off 70 ms, on, burst at +109.7 ms, window ends at +156 ms), a 568 ms drop
-   and an XMICRO probe after each round, 228 ms between rounds. The burst is the same generated
-   `"erase"` word the XT27A recovery sends - one emitter, shared - because the emulation core
-   listens for it whatever family the chip is.
-   The VVDI's own offset is tried first; if that fails the burst is walked outwards from it in
-   5 T0 steps (+-640 us, five ID11 frames), probing every 8 positions. **That is the normal path,
-   not the fallback**: an XT57B set to ID11 is not freed by the VVDI's offset at all, on any
-   retry - the same phase problem the XT27A's ID12 showed. The reply carries how far off the
-   nominal offset the freeing burst was, so the constant can be retuned.
-   `--force` sends the bursts even when the chip already answers, which is how the sequence is
-   exercised on a healthy chip.
-   **Scope**: this restores the channel, not the factory personality. The VVDI follows the burst
-   with 11 encrypted page writes under session nonce `6DCD7463`, whose keystream is not recovered
-   (SS12.5), and those are what make its reset permanent.
-   **Tested end to end** on one XT57B put into each of ID11, ID12 and ID13 with a VVDI. Each time:
-   confirmed stuck (no XMICRO), freed, answering as `XT57X` and reachable by `lf xhorse info`
-   afterwards, and idempotent on a re-run ("not stuck").
-
-   | from | freed in | by |
-   |------|----------|----|
-   | ID11 | 8.4 s | the sweep - the VVDI's offset failed 3/3 |
-   | ID12 | 4.3 s | the VVDI's offset, second round |
-   | ID13 | 2.4 s | the VVDI's offset, first round |
-
-   Note this is the **opposite** of the XT27A, where ID11 works on the nominal offset and ID12
-   needs the sweep. So the offset is not a property of the emulated type: the same type lands on
-   one chip and misses on another. It depends on the individual chip and the reader, which is why
-   both commands sweep rather than carrying a per-type constant.
-
- - `lf xhorse xt57 nonce --post/--want` - send scripted reader frames after an authenticated XT57B
-   session and report each response with its CRC-8, so a recorded session can be replayed or rebuilt
-   frame by frame (@claude)
- - `lf xhorse xt57 nonce --post` now carries a packed script instead of a 24 frame array, so a whole
-   VVDI session (183 frames) fits in one command; `--rfirst <n>` picks which 64 responses are
-   reported, and a long session is read out in a few passes (@claude)
- - `lf xhorse xt57 nonce --selbits <n>` - send a select frame shorter than 13 bytes, so the
-   authenticate position can be probed with another command set's frames; a `--noanswer`
-   session may now also carry a `--post` script, for probing a mode that has no auth (@claude)
- - `lf xhorse info` - prints the raw channel-B identify reply, not just the four ASCII family bytes;
-   a chip whose model word has been altered shows it in the fifth byte (@claude)
-
-### Fixed
- - `lf xhorse reset` / `lf autel` - **the emulation-exit burst is now generated, not replayed**.
-   It was two tables of 43 and 47 measured pulse edges per chip family, copied into both
-   `armsrc/xhorse.c` and `armsrc/autel.c`, with a comment saying what it encoded was unknown.
-   It is a plain 125 kHz reader-to-tag downlink (docs/xt57b-fullread.md SS12.2): a start gap,
-   then one cell per symbol, each a field-ON time carrying the symbol followed by a gap. The EM
-   word that frees ID11/ID12/ID13 is 42 bits - a 2-bit preamble and a 40-bit value sent
-   least-significant-bit first, `0x6572617365`, the ASCII word **"erase"** - so it is now emitted
-   from that constant rather than from 86 numbers. The Megamos word (ID48/ID8E) is still
-   unexplained, so it is kept verbatim, but as 46 symbols instead of 94 edge positions. autel.c's
-   duplicate copy is gone; it calls `Xhorse_EmBurst()` (new, `armsrc/xhorse.h`).
-   Tested on an XT27A: configure to ID11, ID12, ID13, ID48 and ID8E in turn and recover each one.
-   All five round-trip.
- - `lf xhorse reset` - **phase sweep when the first pass fails**. The burst only frees the chip
-   if it lands at the right point in the chip's broadcast frame, and the frame period differs per
-   type (ID11 RF/32, ID12 RF/40, ID13 RF/64), so one fixed offset can simply miss: an XT27A put
-   into ID12 here was not recovered by the nominal offsets - not by the new code and **not by the
-   old table-based code either**, so this is a pre-existing gap, not a regression. The first
-   attempt still uses the nominal offsets only, so the common case is as quick as before; later
-   attempts slip the burst in 5 T0 steps across a whole 40 T0 frame. That recovers the ID12 chip,
-   and ID11/ID12/ID13/ID48/ID8E now all round-trip repeatably.
- - `docs/xt57b-fullread.md` SS12 - **how the VVDI frees an XT57B stuck in a broadcast emulation
-   mode**, from `xhorse-XT57b-reset-from-id11/-id12/-id13.pm3`. It is not a command on `XMICRO`
-   and needs no key, session or nonce: it is a fixed burst of 43 field dips, sent at +109.7 ms
-   into a 156 ms field-on window, 8 times in two rounds of four (226 ms apart inside a round,
-   1187 ms between rounds) with 70 ms power-cycles between (the fourth drop of a round 570 ms),
-   after which `XMICRO` is answered normally. **The burst decodes.** Split into gaps and field-on
-   times rather than measured edge to edge, it is an ordinary 125 kHz reader-to-tag downlink on
-   the T5577/ATA5577 physical layer - 43 gaps of 16-22 T0 and 42 on-times of either 14-17 or
-   43-46 T0, which are Proxmark's own `T55xx_Timing` defaults (write gap 17, bit 0 = 15,
-   bit 1 = 47). That makes it 42 bits: a 2-bit preamble `00` and a 40-bit payload sent
-   least-significant-bit first, `0x6572617365` - the ASCII word **`erase`**. The competing
-   EM4x05 forward-link reading (a `1` is *no* gap) is ruled out: it would make the burst 63 bits
-   with no two adjacent `1`s. Identical in **120 bursts over 11 traces**, the three XT57B
-   captures and eight year-older XT27A ones, settling an open question from
-   `implementation-plan.md` Update 14 (ID13 shares the ID11/ID12 burst). Activity drops 43 -> 4
-   across the first burst on ID11 and 40 -> 5 on ID13; ID12 is not silenced by the first burst,
-   the known phase sensitivity. With no tag on the pad no downlink burst is sent at all. New
-   tool: `tools/analysis/burstdecode.py`; also `tools/analysis/emburst.py`,
-   `tools/analysis/emsilence.py`.
-   Corrects two things in the first draft of SS12: the burst is sent **eight** times, not four,
-   and the ID48/ID8E word is **not** 47 binary intervals - its on-times take three values (~16,
-   ~45, ~80 T0, cells of 33/65/100), so it is not a two-symbol frame. A reset round sends two
-   such words, differing by one gap, and only the second frees the chip:
-   `00100100111101010000111021001112000111000201002` goes out twice and does not,
-   `0200100111101010000111021001112000111000201002` goes out last and does - confirmed on an
-   XT27A. Neither decodes to ASCII under any expansion of the three symbols into bit strings of
-   length 0-3, either polarity, either bit order, any preamble up to 12 - still open.
-   Also still open: the 11 writes that make the reset permanent are under session nonce
-   `6DCD7463` and undecrypted, but the trace carries the VVDI's answer `519F0319` for it, so they
-   are recoverable.
- - `docs/xt57b-fullread.md` SS11 - **a ninth chip (I), and a correction**. Tag I first read as an
-   **EM4x70** with `lf hitag info` silent and every XMICRO session returning *no ack*: it had been
-   configured to emulate another transponder family, and answered normally after a reset. So the
-   XT57B's car-facing personality spans families, not just HITAG2/ID46, and the tool-facing
-   channel is unreachable while it is set up as one of the others - a chip that does not answer
-   `XMICRO` has not necessarily failed. Its identity words survived the round trip intact.
-   **Correction:** SS11.3 called `49` at `7F` page 5 a collision between A and E and concluded the
-   field could not be a serial. That compared a used chip's overwritten word with a fresh chip's.
-   Both used chips (A and I) read exactly `00000049`, so that is a constant written by
-   configuration; across the seven chips still holding the factory value, all seven bytes are
-   **distinct**. The field is now undetermined - consistent with a per-chip value and with a batch
-   code - rather than ruled out. The conclusion on the ten identity bytes is unchanged: distinct on
-   all nine, no structure, not a readable serial.
- - `docs/xt57b-fullread.md` - **page existence is now proven, not assumed: 280 of 288 exist**.
-   The forward/backward pass cannot decide the interior of an all-zero block, where a latched zero
-   and a stored zero are the same byte; the earlier note's "on the other 34 blocks every page is
-   real" overstated what it had measured. 203 pages were settled by the two passes across eight
-   chips, leaving 77. Those were settled by priming the latch - read a known non-zero page, select
-   the block, read the page under test first: the primer coming back means the page does not
-   exist. All 77 are real, with four controls (two known-real, two known-absent) correct in the
-   same run. The absent set is exactly `7E` pages 0-3 and `7F` pages 0-3, so the chip holds 1120
-   bytes of real storage in 1152 bytes of address space. New: `exists.py`, `pageprobe.py`,
-   `pageprobe-C.json`.
- - `docs/xt57b-fullread.md` SS11 - **eight chips read and compared; there is no readable serial
-   number**. Seven factory-fresh XT57Bs plus the one programmed chip, each read forwards and
-   backwards. Among the seven fresh chips **9 of 280 existing pages differ**: the emulated HITAG2
-   UID at `00` page 0, three identity words at `7E` pages 4-6, and one byte at `7F` page 5 (the
-   last four mirrored at `21` pages 2-4 and `20` page 1). Everything else - every factory table,
-   the `2600CC57...` block at `04`, the fixed table at `20` - is byte-identical. The ten identity
-   bytes are distinct on all eight and show no structure: no shared prefix, no ordering, no
-   low-entropy field, bit balance where eight random samples would sit. `7E` page 6 ends `011D` on
-   all eight, so it is 10 bytes plus a type field. The `7F` byte **collides** (A and E both `49`),
-   so it is not a serial either, and it is not a checksum over the identity or the UID under sum,
-   XOR or CRC-8 in either byte order. Per-chip reach parameters recorded too: the power-up base
-   for nonce `CDB9AE8C`, and that tag H needs a 100 ms field-off where 45 ms suffices for the rest.
-   Tag C was re-read directly rather than converted from its pre-SS18.10 dump; the two agree on
-   all 288 pages, an independent check on SS18.10's `page = slot ^ 4`. Artefacts:
-   `full<A-H>.json`, `full<A-H>-rev.json`, `cmp.py`, `corpus.txt`.
- - `data/traces/xt57b/store-dump/fullread.py` - **a page that does not exist returns the previous
-   read's value**, not zero; a select does not clear the latch. Only blocks `7E` and `7F` have
-   absent pages (0-3), so the common area is two half blocks of 16 bytes. Found when tag B showed
-   its UID four times where tag C had shown zeros - both artefacts of the preceding read. The
-   script now takes `--rev` (read pages 7-0; a page disagreeing with the forward pass does not
-   exist), `--find` (sweep the power-up delay for the wanted nonce), `--base`, `--off` and `--uid`.
-   `docs/xt57b-fullread.md` and SS18.9 corrected.
- - `docs/xt57b-fullread.md` (new) - **a complete, standalone read-out of the chip**: the session
-   shape and handshake, the per-exchange 40-bit keystream and how it covers each frame type, the
-   three Hitag Pro commands with their plaintext encodings, the 8-bit `segment:block` address space
-   with its ignored alias bit, the full 36-block dump with all eight pages of each, an annotated
-   20-exchange transcript decrypted frame by frame, and what is still unknown. Written for a reader
-   with no prior knowledge of the XT57B. Read-only: 8-bit page reads and 16-bit selects only.
- - `docs/xt57-auth.md` SS18.10 - **`OPC = 0x04`, not `0x00`**. SS13.3 and SS17.4 left the low three
-   bits of the command-keystream byte an explicit free choice and took `0`; the full read measures
-   them three independent ways - the decrypted echo is the address exactly, the factory counter
-   tables ascend in page order, and the VVDI's HITAG2 image lands at page *n* for HITAG2 page *n*.
-   Two of the three measure the bits through the read's page field and one through the select's
-   segment field, and they agree. Every `k0` is XOR 4 (`k0(12) = 7F`, `k0(2) = A4`), the index-12
-   select mask is `7F1E`, and `byte0 & 7` is now the segment number directly. The common area of
-   SS18.9 relabels to segment 3, addresses `7E`/`7F`, which is the form the VVDI sends; its select
-   of the main store decrypts to `D800`, the block the transponder image is written to and the
-   power-on default. No measured value moves - `K`, the data and the address map are unaffected.
- - `docs/xt57-auth.md` SS18.9 - **the common area at `FE` and `FF` dumped**. Segment 7 blocks
-   `1E`/`1F`, canonical selects `A400`/`A401`, read live on tag C: three used words each and five
-   zero, eight slots being the whole block since the read opcode `00000AAA` has a three-bit page
-   field. It is SS16.4's identity group - what SS15.3's labelling called `0:00` and `0:01` - so the
-   ten per-chip bytes with the constant `011D` tail live in the common area, not in a segment. That
-   also explains SS16.4's aliases: old `2:1E`/`2:1F` are the two blocks of segment 1, and a read
-   there runs past them into the common area, wrapping the page field. Weak support for SS18.7's
-   common-area reading, not proof: selecting `FE` or `FF` returns four pages and then nothing,
-   where an ordinary block's read runs on, so the pair is at the end of the address space - but it
-   still answers to segment bits 3/7, not the `0` that `D8FF` encodes. Artefacts:
-   `data/traces/xt57b/store-dump/common.py` and `common.txt`.
- - `docs/xt57-auth.md` SS18 - **the select keystream byte 1 is measured, so the select decrypts**.
-   The 40-bit block of SS7.2 is one contiguous stream, so a 16-bit select takes `k0` over byte 0,
-   `K >> 24` over byte 1 and `(K >> 16) & FF` over the tag's echo. `K` was unknown at the two
-   select positions, so both were read instead - index 1 accepts a read (SS9.1's failed attempt
-   there sent index 2's opcode), and index 12's eight read bytes must lie in `78`-`7F` - each
-   anchored on the eight words of the no-select default group, seven 32-bit checks apiece:
-   `K(1) = B0CD03E4`, `K(12) = 1E2BB45E`, the latter matching a VVDI capture in SS7.2. Confirmed by
-   sending one plaintext select (`DD01`) at indices 2, 3, 6, 7 and 12: five different ciphertexts,
-   all opening the same address, all five echoes decrypting to the same byte. Canonical select
-   plaintext = on-air `^ 7B1E`; segment = `(byte0 & 3) ^ 3`, block = `byte1 ^ 1E`. The VVDI's three
-   selects are segment 7 block 1E, segment 5 block 01, segment 4 block 00. Also: the tag's echo is
-   `[g(segment)][block & F]` in plaintext; `k0(12)` is `7B` and `k0(1)` `7A`, correcting SS17.4's
-   `78`/`79`, which had chosen the low three bits rather than measured them; a select is accepted
-   at a read index, so SS17.8's "one upper-five-bit pattern per index" is the wrong reading of
-   SS9.1 step 3. It does **not** settle SS17.11: the awkward group is the two blocks at the top of
-   the block space (`FE FF`), which look like Hitag Pro's common area but answer under the wrong
-   segment bits (`selks.py`, `selks.txt`, read-only) (@claude)
- - `docs/xt57-auth.md` SS17.10/SS17.11 - **the XT57B decodes 36 of its 128 addresses, not 128**.
-   All 256 selects opened at index 1 and read at indices 2-5 (`shallow.py`, `tagC-shallow.json`,
-   read-only): an address returning the live page 0 at all four is not decoded. 92 of 128 are
-   not there at all, so SS15.4's "103 all-zero" was 92 undecoded plus 11 decoded-but-empty.
-   Measured on tag C alone, the map predicts the other two chips exactly - every address holding
-   data on any of the three falls inside it, 25/25 on tag A and 10/10 on B and C. Real storage is
-   1152 bytes; 4096 is the address space. The map (one group of 32 blocks, two of 2 in different
-   bit-4 halves, one empty) is expressible in Hitag Pro's segment configuration only as 8
-   segments of 16 blocks, since `blockCount` is a nibble - so SS17.3's 4x32 reading is the less
-   likely one (@claude)
- - `docs/xt57-auth.md` SS17.8/SS17.9 - Hitag Pro's 24-bit `WriteByte` (`0xA0 | page | bytenum<<3`)
-   probed on tag C, `bytenum` 0-3 at exchange indices 2 and 3: every frame drew no response and
-   ended the session, which is only SS9.1's validity rule refusing a non-read opcode at a read
-   index. A real test needs a write index, and it cannot be made a no-op - the write opcode
-   addresses a different space whose current contents cannot be read first (SS15.5) - so it needs
-   a tag chosen to be spent. Correction: the probe address was picked as all-zero from the dump
-   but is a shallow-index **fallback** - selected at index 1 it returns the live page 0 at indices
-   2, 3, 4 and 5 - so the intended no-op guarantee did not hold; nothing was written only because
-   every frame was refused - confirmed by a full re-dump of all 128 addresses afterwards, byte-
-   identical to the original at 256/256 selects
-   (`data/traces/xt57b/store-dump/tagC-after-writebyte-probe.json`). This also gives a test that separates an
-   unimplemented address from an empty one, so SS15.4's "103 all-zero" is an upper bound on empty
-   storage, not a count of it (@claude)
- - `docs/xt57-auth.md` SS17.6/SS17.7 - the Hitag Pro **plain-mode authenticate is refused** by the
-   XT57B, so the segment configuration cannot be read from the reader side. Probed read-only on
-   tag C: all 256 first-byte values at 104 bits (only `C0`-`C7` answer), every frame length from
-   8 to 104 bits with `FF` + IDE (nothing at any length), and the known-good `C0` frame at every
-   length (103 bits refused, 104 accepted - the chip counts bits). `C0`-`C7` are not modes: all
-   eight authenticate on the same recorded answer, the post-auth keystream is byte-identical
-   under all eight, and the only difference is `reply(Cx) = reply(C0) XOR (x in all 8 bytes)` -
-   three bits that pass through the authentication function linearly. Steering a tag back onto a
-   known nonce needs `--off 45000`; at the default 20000 us the orbit holds no known nonce
-   (@claude)
- - `docs/xt57-auth.md` SS17 - **the XT57B's memory format is Hitag Pro**, and with it the last
-   unknown constant of the command keystream. Matched against the four Hitag XMA variants
-   implemented by the Hitager project (`reference/hitager/`): `Hitag2 + EE`, `Hitag2 Extended` and
-   `Hitag AES` are excluded (5-bit command plus inverse, at most 2048 bytes). `HitagPro.cs` matches
-   every frame the XT57B sends - the 4-bit `0011` IDE read with its 32-bit truncation, the 16-bit
-   `0xD800 | segment << 8 | block` select, the 8-bit `0x00 | page` read, the 48-bit
-   `0x80 | page` + 32-bit data + CRC-8 (poly 0x07) write, the 32-bit page, and 8 segments x 16
-   blocks x 8 pages x 32 bits = 4096 bytes, exactly the measured store size. `SuperChip.cs` (VVDI
-   Super Chip / XT27A) is the same code, so Xhorse already ships Hitag Pro. Index 6 is the one
-   index driven both as a select and as a read, and the keystream there is command-independent, so
-   the measured `C8`-`CF` select window decrypts to Hitag Pro's `1101 1AAA` only if the top five
-   bits of `OPC` are zero: **`OPC = 0x00`, `k0(2) = A0`**, and SS13.3's `d(i)` table becomes the
-   absolute command keystream rather than a relative one (@claude)
- - `docs/xt57-auth.md` SS16.4 - a third XT57B dumped. Its UID was read first and used as a
-   prediction: address `3:1E` slot 4 decrypts to `95298F14`, matching `lf hitag info` exactly, on a
-   second chip nothing was fitted to. Tags B and C are byte-identical at 123 of 128 addresses, so
-   the entire per-chip content of a fresh XT57B is five words: three identity words at `0:00`
-   (aliased at `2:1F`), one 16-bit field at `0:01` (aliased at `2:1E`), and the ID46 page 0. The
-   identity words carry a constant `011D` tail and are independent of the emulated UID (@claude)
- - `docs/xt57-auth.md` SS16 - a second XT57B dumped and diffed against the first. The decryption is
-   verified on a chip it was not derived from: address `3:1E` slot 4 decrypts to `11D89614` and
-   `lf hitag info` on that tag reports exactly that UID, while `"MIKR"`/`"..ON"`/config stay
-   byte-identical across both tags. 102 of 128 addresses identical (all zero), 26 differing; tag A
-   is programmed (VW part number, `CAFECAFE`, record templates), tag B near-blank but carrying
-   ascending index tables. The key is global - same 64-bit reply from both tags - but the nonce
-   timing is per-tag (base 119296 vs 119568), so SS13's recipe needs re-steering per chip (@claude)
- - `docs/xt57-auth.md` SS15 - **the XT57B store is read out in full**: 128 addresses, 1024 words,
-   4096 bytes, at nonce `CDB9AE8C`, read-only (16-bit selects and 8-bit reads, nothing written).
-   The unknown opcode byte cancels out of the addressing (`on-air byte = A0 ^ d(i) ^ s`), so the
-   five unmeasurable bits of SS13.3 are not needed. The last unknown keystream constant is measured,
-   `D = 4D494B1B`, confirmed by a known word read at a deep index and by address `3:1E` decrypting
-   to the stored ID46 image - page 0, `"MIKR"`, `"..ON"`, config - in ASCII. The whole session
-   keystream is now absolute. Dump and scripts in `data/traces/xt57b/store-dump/` (@claude)
- - `docs/xt57-auth.md` SS12.3 - the select decode was wrong. Byte 1 bits 3 and 4 are address bits,
-   not ignored bits, so the store is 128 addresses and not the 8-per-position that was swept; and
-   the three select positions address one space through an XOR offset on the select value, not the
-   disjoint sets SS13.5 claimed. Verified by predicting index-1 selects for groups found at index 12
-   (@claude)
- - `docs/xt57-auth.md` SS14 - the generator hunt, redone against the corrected keystream: not a linear
-   recurrence in any of six bit orderings, not states of the public nonce register, not an affine
-   filter of it at any offset to 20,000 clocks, not a quadratic one, and `k0` is not a byte of the
-   data keystream. The exhaustive HITAG2 filter-generator state recovery over the anchored 160 bits
-   has **completed with a null in both bit orders**: of all 2^48 states, none produces that
-   keystream MSB-first or LSB-first, so the channel is not HITAG2's cipher clocked as a contiguous
-   40-bits-per-exchange stream however the bits are ordered. 2 h 45 min and 2 h 43 min on 32
-   threads, guided DFS, ~2^43 node visits each, validated against a planted state. What survives:
-   a per-exchange block function of (key, nonce, index), now the leading hypothesis, and a
-   HITAG2-like core with Xhorse's own taps or filter constants (@claude)
- - `docs/xt57-auth.md` SS13 - the XT57B **command** keystream is recovered for a whole session, up to
-   one unknown byte: the write opcode is the read opcode XOR `0x80` in plaintext (seven independent
-   confirmations), the plaintext command byte does not depend on the exchange index, and two measured
-   cross-window links join every index into one chain. The five remaining bits are the plaintext read
-   opcode, which the protocol never transmits in clear (@claude)
- - `docs/xt57-auth.md` SS13.4 - 13 of the 17 data-keystream values were wrong, inherited from the
-   "HITAG2 pages 0-7 in order" assumption SS9.1 step 6 refuted. The `A5AE`/`A5AF` window is corrected
-   absolutely (anchored on the live emulated page 0); the other two windows are corrected relative to
-   each other and left with one unknown 32-bit constant, since the VVDI traces show the word index 7
-   reads is the same on two different tags and so cannot be the live page 0. Replays were unaffected
-   (a write and its read-back share the error) (@claude)
- - `docs/xt57-auth.md` SS12 - the memory map was about three times too large: every exchange between
-   two selects returns the *same* eight words, so an ID46 session reaches 24 words (96 bytes), not 72
-   addresses. `T1`/`T2`/`T3` of SS7.6 are one set of words, not three (@claude)
- - `docs/xt57-auth.md` - the post-auth keystream at exchange indices 13-20 was off by a constant
-   `0x000C0000`; corrected, and the missing index-5 word (`6CC0FE4B`) recovered (@claude)
- - `docs/xt57-auth.md` SS9.1 - the XT57B *command* keystream depends on the 104-bit select payload,
-   not on the nonce alone: a chip whose family string has changed answers none of the recorded
-   command bytes. The data keystream is unaffected and stays a function of (nonce, index) (@claude)
- - `docs/xt57-auth.md` SS9.1 step 9 - the family/model identifier is not address `13` of the `A5AF`
-   window. It is the write-mode window's index-2 location, which reads `00000000` on an undamaged
-   chip; a non-zero value there is what makes an XT57B report `XT5F`. Writing zero back restores
-   `"XT57X"` (@claude)
-- Changed `lf xhorse info` and `lf xhorse dump` so the two no longer overlap: **`info` prints what the chip is, `dump` prints that same header and the memory under it**. The header is six fields on every family - chip type, identify reply (channel B), chip ID, emulated UID, emulated type and config word - printed by one helper the two commands share, so `info` no longer lists the first 8 image pages and `dump` no longer repeats a different header. On a channel-B chip the split also decides how much is read: `info` reads the three blocks its header comes from (`b00`, `b1E`, `b1F`), one session, where `dump` reads all eight, two. An XT27A's config words (bank-1 `0x3D`/`0x3E`) were not in `info`'s reply at all, so the firmware now reads them in the bank-1 session it already opens for the type byte - two more page reads, no extra session - and `lf_xhorse_info_t` gained `cfgword[2]` / `cfgword_ok` for them, which means **this needs a reflash**. An XT136 has no chip-ID pages and no `0x3C`, and whether page `0x0E`'s high byte is its type byte is still a guess (`docs/xt136.md` SS5), so its header states that rather than inventing the fields. The `7372` / `E430` seed reply is removed from both outputs: it was there for testing, and on an XT136 it is a timing counter rather than a property of the chip (the struct field stays, since the firmware still fills it). `xt_read_typeword()` goes with it, now that nothing reads the type byte on its own. The header shows values and not where they live - no `(bank 1 pages 33-36)` or `(s3 b1E pages 4-7)` after each field, no `(channel A)` after the chip type - with the addresses kept in `docs/xt37.md` SS5r instead; the chip type is yellow and the type byte is `0x`-prefixed on every family, where channel A and channel B had differed on both. The two suffixes that are caveats rather than addresses stay: an XT136's chip ID line says it has none, and its type byte is still marked `(if that is the type byte)`, which has never been confirmed. Verified after flashing on an XT27A - both commands print the same header, config words `0000020A 0370CA18` matching bank-1 pages `3D`/`3E` in the dump printed under them - and on an XT37, where `info` is the header from one session and `dump` the header plus all eight blocks in 14.0 s. Two bits of alignment went with it: the `Emulated UID` line used the page table's two-character confirmation mark, which padded a confirmed read with trailing blanks where no column follows, so an end-of-line variant prints nothing when the read agreed and still shows the red `?` when it did not; and every banner is now padded by one helper to a common 44 columns, where each had carried its own fixed dash string and so varied with the family name's length (the two XT27A banners were already 44, so they are unchanged) (@claude)
-- Changed `lf xhorse dump` to dump an XT37/XT57 as well, so one command reads whichever Xhorse super-chip is on the antenna. It reaches the channel-B view through its own not-found path - an XT37/XT57 answers the XMICRO identify and never the channel-A handshake, so `dump` tries channel B only once the XT27A and XT136 handshakes have both found nothing, which means an XT27A pays nothing for it. The table is `lf xhorse xt57 read`'s, now printed by a helper the two share, and the header gives the family (with the identify CRC checked), the **chip ID**, the emulated UID, the emulated type byte and the config word. The chip ID is the channel-B equivalent of channel A's 16-byte one: the identity block `s3 b1E` pages 4-7, the only four full 32-bit words on the chip and unchanged across every set and reset in the captures (`docs/xt37.md` SS5l) - not the emulated UID, which is page 0 of the image block and regenerated at random on every set. All of it comes out of the same read pass as the table rather than costing extra sessions, so a whole dump is two sessions plus the identify. Verified on an XT37: 11.3 s, chip ID `25FD4F9043C642CC7352653AA9BE6214`, UID `ED642E16`, type `36`, all eight blocks matching SS5l. No regression on an XT27A: `dump` takes the channel-A path exactly as before (chip ID `3419314F863F8BBE2ECB15BF1BE97F2B`, type `0x36`, both banks, all 64 pages each, no unconfirmed marks, 5.2 s) and never attempts the channel-B identify, since the new branch sits behind `found == 0`; `lf xhorse info` is unchanged on both families by the shared-helper refactor, beyond its identify line now aligning with the rest (@claude)
-- Added `lf xhorse xt57 write` - writes arbitrary channel-B pages of an XT37/XT57, the general case that `set` and `restore` are fixed recipes of. `--arg` is the select operand `read` already takes, `--page` a page or an inclusive range, `--data` the word written to each page named, so a range clears or fills a block in one session; it builds the session from keystream exactly as a read does, so it reaches any (block, page) the select can address, and chunks a long range as an image write does. Each page is written and read straight back and reported good only if the chip returns what went in. Pages 0-3 of `s0 b00` (the live emulated image) and page 4 of `b1F` (the type byte) need `--force`, since another command owns the whole recipe there. What it is for is the residue a set leaves: a set writes its own type's image and config word and clears nothing the *previous* type used, and neither does a reset (`docs/xt37.md` SS5m), so after the ID48 experiment of SS5s the bench chip read `0000AAAA` across `b00` pages 4-7 and all of `b01`. Verified: those 12 pages zeroed in two sessions, all verified, a full read returning a clean image and `lf hitag info` still answering `UID ED642E16`. This also cleared `b01` pages 2-3, whose `000026B1 0000D809` the ID48 fill had already destroyed (@claude)
-- Changed `lf xhorse xt57 read` to batch blocks into as few sessions as the protocol allows, instead of one session per block. `xt_read_blocks()` builds a select plus its eight page triggers for several blocks into a single script, so a whole chip is **two sessions, not eight** - one nonce search and one "you can cancel this operation" notice per session rather than per block, and no field-off pause between blocks. Keystream depth is not the limit (all eight blocks need 72 exchanges and the XT37 tables hold 178, `docs/xt37.md` SS5d); the binding one is `XHORSE_XT57_MAXPOST` - 64 responses per reply - which fits seven blocks at 7 x 9 = 63. The chunk also shrinks to a short table's `nfull` so a nonce holding only a keystream fragment still reads what it can. Verified on an XT37: all eight blocks, every page matching the hand-derived map of SS5l, 13.1 s wall clock, two notices. The edit that introduced it also deleted several helpers and the `settype` command; they are restored, and both paths re-tested on hardware afterwards (`settype -t 36` reads the config word and correctly reports nothing to do, `restore -u ED642E16` re-verifies all 5 writes) (@claude)
-- Changed `lf xhorse xt57 nonce` - the 104-bit select now carries the family bytes the chip itself reports to the `0011` identify, instead of the constant `C0 "XT57" 123456789ABCDEF0`. A chip answers no nonce at all to a select carrying another family's bytes, so an XT37 previously needed `--select C058543337123456789ABCDEF0` spelled out and now needs no arguments (verified on one: flags `AICFN`, nonce `D2BFF843`). Only the standard 13-byte `0xC0` form is rewritten, only when the identify CRC validated, and an explicit `--select` is still sent verbatim - the new `F` flag says which happened. `xt57 set`/`restore` keep the constant on purpose: they replay a keystream recorded under an `XT57` select. No regression on an XT57B: it identifies with a valid CRC, and a 14-session sweep steered onto four recorded nonces (`6DCD7463`, `36E6BA31`, `CDB9AE8C`, `F9B735D1`) authenticated at all four with every reply byte-for-byte the recorded one, 0 mismatches (@claude)
-- Changed the channel-B identify check - it tested `rx[0] == 'X' && rx[1] == 'T'` and took the rest on trust. A 40-bit reply's last byte is the CRC-8 of SS7.1 over the `0011` command byte and the four family bytes, so `xh_ident_crc_ok()` now validates it and the probe rejects a reply whose CRC is wrong rather than accepting any two bytes that read `"XT"`; a 32-bit reply is still accepted, since it carries no CRC byte (the XT57B read4 traces show the 5th byte dropping out on weak coupling). `lf xhorse info` prints the reply as family + CRC with an ok/BAD verdict, and `lf xhorse xt57 nonce` reports it as the `C` flag, with `identify CRC bad` replacing the old `no XT57X` note (@claude)
-- Changed `lf xhorse xt57 restore` on an XT37 to the order the tool itself uses. Session 2 of `xhorse-XT37b-reset-from-ID48.pm3` runs at nonce `C1CBFC8C`, which the XT37 tables already cover, so the VVDI's reset decrypts frame for frame: select `s3 b1F`, read page 7, **write the config word `01F00036` first**, then select `s0 b00` and write the image (`E7EC931E` - a fresh random UID - then `4D494B52`, `00004F4E`, `06AA4854`). That is the reverse of a set, and both are right: a set must finish the image before the config word because that word makes the chip emulate (`xt57b-fullread.md` SS12.7), while a reset puts the chip on a reachable personality first so a session that dies halfway still leaves it answering. **(correction)** the claim that `restore` "had it backwards, image-first" was wrong - `xt57_build_steps()` already orders by type (image first only for a broadcast type, config first otherwise), so it was right here; what appends the config last whatever the type is the decoded-image path added for the XT37. `restore` now uses `xt57_build_steps_reset()` on an XT37 anyway, for a different reason: `reset-transponder-xt57b.pm3` session 3 maps one-to-one onto the native step list and shows the XT57 writing config pages 4, **5 (`0x49`) and 6 (`0xC900`, then `0`)** where an XT37's reset writes page 4 alone - 21 exchanges against 14 (`docs/xt37.md` SS5v). Verified: all 5 writes in the tool's order, chip reading back UID `ED642E16` type `36`. See `docs/xt37.md` SS5u (@claude)
-- Fixed the channel-B recovery field-off - **(correction)** SS5s blamed `xt57 reset`'s failure on ID48 having no broadcast frame for the burst to synchronise against. Wrong: a sniff of the Xhorse tool recovering the same chip (`xhorse-XT37b-reset-from-ID48.pm3`) shows it simply drops the field for **720.3 ms** and then gets its `5AA5` ack - no burst, no word, no phase. Every field-off here was far shorter: 20 ms in the identify probe (`XH_T_FIELD_OFF_US`), 228 ms between reset rounds (`XT57_EM_PROBE_OFF_US`), 200 ms in the probes SS5s tried. So an emulating chip was never given long enough to stop emulating and listen. Added `XH_T_FIELD_OFF_LONG_US` (760 ms), used by the reset path, and `lf xhorse info` now spends it once as a second attempt before reporting no channel-B chip. Verified: a 750 ms field-off reaches the chip normally, and `info` still reads a non-emulating chip unchanged. See `docs/xt37.md` SS5t (@claude)
-- `docs/xt37.md` SS5s + `lf xhorse xt57 set` - **setting an XT37 to ID48 makes it deaf to channel B and nothing in this client brings it back.** The write itself is correct - 17 of 17 pages verified, config word `3FF00048` read back, and the chip emulates a Megamos properly (`lf em 4x70 info` answers with tag ID `78 B9 04 19`, built from the image's own pages) - but no XMICRO ack appears anywhere from 2 ms to 360 ms of power-up afterwards. `lf xhorse info`'s own hint had said so for the XT27A ("an EM type (ID11/12/13), ID48, ID8E or ID8A never answers it") and it holds for the XT37. `xt57 reset` was tried seven times - default, `erase`, `7935`, `megamos`, and a 64-position burst sweep - and `lf xhorse reset` too; all failed, and the chip needed the Xhorse programmer. The reset works by landing a burst in a *broadcast* frame, and ID48 is reader-talk-first, so there is nothing to synchronise against. `set` now refuses type bytes `0x8C`, `0x35`, `0x48`, `0x8E` and `0x8A` without `--wipe`, where before only the broadcasting ones were gated (@claude)
-- Changed `lf xhorse xt57 set` - it now covers the XT37 as well, writing a whole image and committing the config word in one operation, which is what the tool itself does and in its order (image first, config last, `xt57b-fullread.md` SS12.7). All 17 decoded images (`docs/xt37.md` SS5p) are available through it, chunked over several sessions via the `'X'` markers `xt57_run_session` already understood. Three things this fixed: the **full config word** is written rather than the type byte patched into whatever the chip held - the upper half is not a constant (`01F0`, `3FF0` for ID48/MQB, `7FF0` for ID7935) and ID7935 also writes page 5 (`00000240`); on an XT37 the **decoded capture is preferred over a built recipe**, because the built ID46 recipe writes the XT57's config pages 5 (`0x49`) and 6 (`0xC900`) which an XT37's own sets never touch; and the broadcast warning is raised only for the types that actually broadcast (type byte `0x8C` or `0x35`) instead of every image. `setimage` is removed as redundant and `settype` is relabelled as the advanced config-word-only path. Verified on an XT37: `set -t ID46 -u ED642E16` wrote the 4-page image and `01F00036` across 2 sessions, all 5 writes verified, chip reading back UID `ED642E16` type `36` (@claude)
-- Added `lf xhorse xt57 settype` - writes the emulated type byte of an XT37/XT57 (config block page 4, `docs/xt37.md` SS5o) as select/write/read-back, reporting success only if the chip returns what went in. It preserves the config word's upper half, which varies by type and is not understood (SS5p), replacing only the low byte; it refuses a type whose emulated image it cannot also write, since `0x36`/`0x37`/`0x46` share one image while any other type set byte-only would leave the chip emulating a type whose image is absent - a one-way door per `xt57b-fullread.md` SS12.7 (`--force` overrides); and it prints the command that restores the previous type. Verified `36 -> 37 -> 36` on an XT37 with the image and UID unchanged throughout. A first attempt reported "no read-back came back" having written nothing - correct, but caused by the in-call nonce sweep being too narrow (16 sessions) for the phase drift between runs; it is 30 sessions over ~60 us now, and the same widening went into the read path. Full image writing is still not implemented (@claude)
-- Added `lf xhorse xt57 read` - reads channel-B pages of an **XT37 or XT57**. It identifies the family from the chip's own identify reply, picks that family's keystream table, finds a power-up delay that reaches one of its nonces, then reads a block as a select plus eight triggers and decrypts each page. `--arg` is the select operand (segment << 5 | block, so `0x7F` is the config block), `--at` skips the search, and with no argument it walks every block the family is known to use. The reads are *built* from keystream, not replayed, so they reach addresses no capture contains. Verified against the hand-derived map: `s0 b00` returns the live image `ED642E16 4D494B52 00004F4E 06AA4854`, `s0 b12` returns `00000305`, `s3 b1F` the type word - all byte-identical (@claude)
-- Changed `lf xhorse info` - an XT37/XT57 is no longer reported as "not currently supported". It now prints the identify reply with its CRC checked, then opens a session to read the **emulated type byte** from the config block (`s3 b1F` page 4) and names it from `mem-layout.md`'s table, every entry of which was confirmed against a decoded set session (`docs/xt37.md` SS5p). The whole config word is printed alongside, since its upper half varies by type (`01F0`/`3FF0`/`7FF0`) and is not understood. If no recorded nonce comes up it says so instead of failing (@claude)
-- Added XT37 keystream tables and made `xt57_ks_t` family-aware via a `sel_auto` flag: an XT57 table replays a select recorded as `C0 "XT57" ...` verbatim, while an XT37 table has the firmware fill the family bytes from the chip's identify reply - which is what lets one table serve any chip of the family, since `K` depends on (nonce, index) alone and `k0` additionally on that select payload, leaving only the per-tag power-up delay to search for. The delay is **computed, not searched**, the way the hitager tool does it: one no-answer session reads the nonce the chip is producing, the client steps the LFSR for the clock distance, and a target `d` clocks forward sits at `delay - d * 8 us` and one `d` behind at `delay + d * 8 us` (`docs/xt57-auth.md` SS10.3) - **both** directions, since searching only forward makes a target a few clocks behind look like most of a 715M-state orbit away, which is how an XT57 presents against these tables. The field-off time is carried per family too, and that turned out to be the whole story behind the earlier flakiness: at the XT57's 45 ms an **XT37 pins its nonce** and stops tracking the power-up delay (SS4a), so steering was impossible and sweeps succeeded only by luck. With 200 ms for XT37, `lf xhorse info` went from 76 s to **4.8 s** and a full eight-block read from blank rows to **13 s with every block present** (@claude)
-- `docs/xt37.md` SS5q - **all 39 XT37 sessions now decode**: the last one, `set-ID8C` session 3 carrying ID8C's type commit, had lost its nonce frame to a broken demodulation (two fragments `0BF`/`1F0` that an earlier pass mistook for the nonce and answer fields). Re-reading the handshake found the answer `B728EDDE` and reply `1913A186AA4460CE` intact, and since an answer authenticates at exactly one nonce the chip can identify it: every nonce is a window on the shared LFSR stream and the XMICRO window bounds the power-up to ~100-160 ms, which is 7599 positions, of which 21 fit either fragment - and exactly one, `0BF76AA0` at 140100 us, returned the captured reply while the other 20 stayed silent. It sits 4 clocks from `BF76AA08`, the nonce ID8A's commit session used, so the tool's commit sessions land at the same delay. (Only the 12-bit fragment was real; the 9-bit one is debris, and requiring both had put the sole match at a 1.47 s power-up.) Decoded, the session selects `s3 b1F`, writes page 4 = **`01F0008C`** and reads it back identically - ID8C writing the same type byte `0x8C` as ID11/ID12/ID13, as `mem-layout.md` says for both, with the common `01F0` wrapper. Read-only throughout (@claude)
-- `docs/xt37.md` SS5p - **every XT37 set session decoded**: 38 of the 39 XMICRO sessions in `data/traces/xt37b/`, keystream recovered for 12 steerable nonces by the SS5n read-only probe. The one failure is `set-ID8C` session 3, whose nonce *and* answer both demodulated corrupt, leaving nothing to identify the nonce from (three other mis-decoded nonces were recovered from their answers). 354 of 358 write/read-back pairs agree. The **type byte** is written at `s3 b1F` page 4 for all 19 sets, and every value matches `mem-layout.md`'s type-byte table where it has an entry - including ID11/ID12/ID13 all writing `0x8C`, ID7938 `0x47` and ID4E `0x64` - nineteen independent agreements with a table derived from the app decompile. **(correction)** SS5o called `01F000` a fixed wrapper: ID48 and MQB write `3FF0` and ID7935 writes `7FF0`, so only the low byte is the type. Sets come in three shapes - the ID46 family writing four pages of `s0 b00`, small-image types a few `0000xxxx` pages, and large-image types writing `b00` onward then zeroing a run of blocks, which is what decides whose image survives. This **proves SS5m**: `set-MQB` writes `s0 b0C/b0D/b10/b12` byte-for-byte as the live chip still reads them, so SS5m's "probably a shifted remnant" hedge for `b10`/`b12` is settled, and `set-ID8E` writes `b01` pages 2-3 exactly as the chip reads them now, finishing the one block SS5l could not place. Read-only throughout (@claude)
-- `docs/xt37.md` SS5o - the XT37 **type-byte write**, decoded: sessions 1 and 3 of `set-ID8A-H` give the rest of the set-type flow. Session 3 selects **segment 3 block 1F** and writes **page 4 = `01F0008A`** - `0x8A` being ID8A - and the chip now reads `01F00036` there after the reset, so the type is committed as `01F000<type>`, a fixed wrapper plus the type byte, in the same page `xt57_build_session()` writes the XT57B's type to. Session 1 is the genuineness check: it reads the identity block `s3 b1E` pages 4-7 and returns `43C642CC 7352653A A9BE6214` - **byte-identical to what the live chip returns at those pages today**, a capture decoded with keystream measured hours later from a different nonce, which independently validates the keystream method, the block map (SS5l) and the addressing model (SS5k) at once. Full flow: check `s3 b1E`, write the image, then commit the type - the order `xt57b-fullread.md` SS12.7 describes, since once the type byte is in the next power-up has the chip emulating. The session-3 nonce needed power-up `140068 us`, agreed by four independent stream anchors (@claude)
-- `docs/xt37.md` SS5n - **the ID8A set session decoded in full**: 167 exchanges at nonce `D4BD0543` (79 writes, 79 read-backs, 10 selects, terminator), with keystream for all 166 indices recovered from 8 read-only probe passes rather than the ~1350 sessions per-index probing would need. The shortcut: every plaintext in a set session is `0x80|page`, `page` or `0xD8|seg`, which vary only in the low 3 bits, so each recorded frame pins `k0`'s high 5 bits for free; any byte sharing them is a valid read, so a read-only session traverses all indices; and with no select the window stays `s0 b00`, whose zero pages make four of eight probes return `K(i)` while the UID-returning probe fixes `k0`'s low bits. The session writes the ID8A image to `s0 b00` pages 0-7 (`8A0AD459 75020AE0 A03448A3 A77F0000 00004DAD 000059AD 00000000 7771654D` - the last being `"wqeM"`, the marker `armsrc/xhorse.c:1227` writes, confirming the decode independently), then `s0 b01` pages 0-2 and `s0 b02` page 0, then zeroes blocks `04`-`0B`, skipping `03`. **This identifies `s0 b01` as per-type config written by every set** - the block SS5m could not place - and explains why the MQB image survived at `0C`/`0D`: an ID8A set never touches them. 56 of the 57 checkable write/read-back pairs agree; the one that does not is flagged. Read-only: no write frame was sent to the chip (@claude)
-- `docs/xt37.md` SS5m - **(correction)** XT37 blocks `0C`/`0D` are not a serial number, as SS5l guessed from their printable bytes - they are **28 contiguous bytes of `chip8BData`**, the 174-byte plaintext constant the Xhorse app appends for the MQB type, byte-exact at blob offsets 68-95 with a linear page mapping (2 bytes per page, 16 per block). `set-type.md` had already noted the ASCII `D6A0091GH3A7559695G` sits mid-blob. `data/traces/xt37b/xhorse-XT37b-set-MQB.pm3` is in the capture set, so these are left-over image data from that set: a reset restores the ID46 personality in `s0 b00` and the type byte in `s3 b1F` but does not wipe the image area, so the other blocks are emulated-image scratch space rather than identity. `s0 b10`'s `21011100` and `b12`'s `0305` also occur in the blob but at offsets that do not fit that grid (135 and 170 vs a predicted 132 and 164), so `b10` is probably a shifted remnant and `b12` is a guess; `s0 b01`'s `26B1 D809` is in no app blob and stays unidentified (@claude)
-- `docs/xt37.md` SS5l - the XT37's complete block map, and **(correction)** SS5i's sweep was incomplete: it read only pages `{0,2,6}` of each block, its can't-miss argument having depended on the XOR model SS5k refuted. A complementary pass over 4 segments x 32 blocks found one more block and the important one - **`s3 b1F`, the config block**, whose page 4 `01F00036` ends in type byte `0x36` = ID7936/ID46, the factory personality this chip was last reset to, in the same page `xt57_build_session()` writes the XT57B's type to (its select `0x7F` *is* `s3 b1F`). `s3 b1E` is the identity block the tool's identify read targets, holding the only four full 32-bit words on the chip and unchanged across every set and reset in the captures. Final: **29 words = 116 bytes in 8 blocks** of 128 addressable, coverage 128/128 x 8 pages with the one dropped session re-run and empty. `s0 b0D`'s six pages are all printable - `"GH3A7559695G"` - which looks like a serial, flagged as shape-only; `s0 b01 b0C b10 b12` remain unidentified (@claude)
-- `docs/xt37.md` SS5k - **(correction)** the XT37's layout is plain NXP Hitag Pro, and two earlier claims in this file were wrong. `command-reference.md` SSD/SSG documents the hitager drill channel - read page `i08<pp>`, 0-7 within the selected block; write page `0x80 | page`; write one byte `0xA0 | page | (bytenum & 3) << 3`; 32 blocks of 8 pages x 4 bytes - and the chip matches it exactly. So `0xA0` is the **write-single-byte opcode**, not a read: SS5f's `0xA2` was refused because an 8-bit frame carries neither its byte nor its CRC, and SS18.1's formula describes a write. And the per-index/per-window XOR masks of SS5f/SS5h **do not exist** - they were an artifact of SS5d assuming the ID12 session wrote pages `0,1,2,3,4` in order, which shifts `k0(i)` by exactly that XOR; the tool actually wrote pages `2,1,4,3`. Corrected masks `k0 = FE 74 74 D9 6B 17 AA 1B` read page 0 as the UID `ED642E16` at **all eight indices**, so there is no index-dependent addressing: a read is `(segment, block)` from the select and `page 0..7` from the 3-bit trigger. Segment labels in SS5i were off by 2 for the same reason. Re-derived, all 448 reads agree with zero conflicts, and the emulated HITAG2 image is pages 0-3 of segment 0 block 0 - the block a session opens in - in canonical UID/key-low/key-high/config order (@claude)
-- `docs/xt37.md` SS5j - the XT37's whole reachable address space read out in plaintext: all six remaining populated windows swept at all eight triggers in all four groups, 48 sessions and 336 reads, every one consistent with `word = trigger ^ c_group ^ c_window` and every word identical from all four groups and both indices of each pair. **27 words = 108 bytes** across 7 windows: `0x40` is the live HITAG2 image, `0x3E` holds four full 32-bit words, and `0x41 0x4C 0x4D 0x50 0x52` hold 2, 8, 6, 2 and 1 words, all `0000xxxx`. **(correction)** SS5h's "a window holds four words" generalised from `0x3E` alone - windows hold 1, 2, 4, 6 or 8, at word indices `0..N-1`. Two limits stated: `c_window` is observable only where a window is partly populated (unique at `0x52`, ambiguous elsewhere, and at `0x4C` - all eight words live - every value fits), so word numbering inside a window is known only up to that symmetry; and all of it is at one nonce, indices 1-8. Window `0x4D`'s words read as the ASCII pairs `GH 3A 75 59 69 5G`, flagged as a hypothesis from byte values alone. Read-only throughout (@claude)
-- `docs/xt37.md` SS5h/SS5i - the XT37's window addressing, mapped. Reads are **XOR-addressed**: `word = trigger ^ c_group ^ c_window`, where the index pair and the window each contribute a 3-bit mask (`c_window` = 0 at block `0x40`, 6 at `0x3E`), a window holds four words at indices `0..3` and the other four addresses read zero. Window `0x3E` was swept at all eight triggers in all four groups: four words (`7352653A A9BE6214 25FD4F90 43C642CC`), both indices of every pair returning the same one - a free check on all eight `K(i)`. All 256 blocks were then probed with a detector that cannot miss (one select, trigger 0 at every index, so the words read are `{c, 2^c, 6^c}` and for all eight possible `c` at least one falls in `0..3`); five sessions whose nonce never came up were re-run and read zero, so the sweep is complete at 256/256. **Only seven distinct windows hold data** - `0x3E 0x40 0x41 0x4C 0x4D 0x50 0x52` - each answering at two addresses because **bit 7 of the block is ignored**, making the select's block effectively 7 bits. `0x40` is the window a session opens in: it returns the live HITAG2 image. An earlier four-windows-per-session sweep that reported everything empty was a false negative - it probed `0x3E` at a word that reads zero (@claude)
-- `docs/xt37.md` SS5f/SS5g - the XT37's read-trigger encoding, measured against known plaintext. A read address is `(window, exchange-index-pair, trigger & 7)`: the trigger is **three bits and nothing else** - `0x08`, `0x0A`, `0x10`, `0x12`, `0x20`, `0x80` and `0xA2` all got no answer and killed the session at the first frame, so **(correction)** SS18.1's `0xA0 | page | bytenum << 3` does not describe this command and `xt57_build_session()`'s `arg & 7` does. Exchange indices pair up `(1,2) (3,4) (5,6) (7,8)`, which is SS12.2 measured rather than inferred: the same trigger returns different pages at different indices but agrees within a pair. Of the eight words a group exposes, four are the live HITAG2 image and four read zero - words `0-3` for groups `(3,4)`/`(7,8)` mapping trigger to page directly, words `4-7` for `(5,6)`, and groups `(1,2)`/`(5,6)` mapping it as `(trigger & 3) ^ 2`, which is a swap of the low address bits rather than an offset. A built 16-bit select is also accepted (`16:2420` for block `0x1E`, echo `0654`, CRC ok), so windows are reachable. Requiring the four non-zero reads to be the four image pages over-determines each index and pins `K(1..8)` at nonce `B52F4150` exactly, with the zero read as an unfitted fifth constraint and the high halves matching SS5d's write-session derivation. Image verified unchanged afterwards; no write frame was sent (@claude)
-- `docs/xt37.md` SS5d - **the XT37's keystream is recovered and the chip reads out in plaintext.** The command keystream came from the write session at nonce `B52F4150`, whose plaintexts are fixed by `xt57_build_session()` (`0x80 | slot` for a write, `slot & 7` for a read): `k0(1..10)` built into read frames that appear in no capture, and the chip answered all ten with valid CRCs - a wrong mask is not a valid command and kills the session, so 10/10 is the test passing. The data keystream needed a correction the XT57B work did not: decrypting under the capture's all-zero user data gave `ED6448E6` where the live emulated UID is `ED642E16` - right in the high half, wrong in the low - because the tool generates a random UID on every set, so an ID12 image's UID pages are not the user data. Their high half is always `0x0000`, so the top 16 bits of `K(i)` are sound; anchoring on the live UID (readable with `lf search`, SS11's own trick) pins the rest, and the two derivations agree exactly at indices 1 and 2 (`3E58`, `1D80`). What comes out is real: `4D494B52` ("MIKR"), `00004F4E`, `06AA4854` - the same config word as the XT57B dump - zero pages, and the live UID. Still missing for a whole-chip read: the trigger-to-page encoding, keystream past index 10, and entering other windows (SS5e). All read-only: no write frame has been sent to the chip (@claude)
-- `docs/xt37.md` SS5b - **an XT37 authenticates and answers scripted reads.** 22 captures of an Xhorse tool configuring one (`data/traces/xt37b/`, @en4rab) yield 12 distinct `(nonce, answer, reply)` triples, consistent wherever a nonce recurs; the tool's own select is `C0 "XT37" 123456789ABCDEF0`, the frame the new auto-build produces. Steering to `BFFF6ABF` (2160 clocks forward of `6DCD7463`, so power-up 103548 us) and sending its captured answer returned the captured 64-bit reply byte for byte, and the tool's own post-auth frames replayed with 5/5 CRCs valid and every response identical to the capture - one of them fuller than the capture, whose decode had truncated a 40-bit reply to 18. Not yet a full read: the only recorded read sessions are the tool's six-frame identify read, reaching further needs the family-specific command keystream, and the responses stay ciphertext until a data keystream is recovered for one of these nonces - which the known-plaintext writes in the `set-*` captures should give offline. All read-only: no write frame was sent and no `--post` script contains one (@claude)
-- `docs/xt37.md` SS4a/SS4b/SS5a - an XT37 cannot be read with what this repo holds, now measured rather than argued. Two new facts made the test possible: its nonce LFSR is the *same* as the XT57's (same taps, same orbit - any XT37 nonce sits 84-91 clocks ahead of `6DCD7463`, and a sweep at `delay + d*8 us` lands on the recorded nonces exactly as predicted), and its nonce state is retained far longer than the XT57B's ~33 ms - at `--off 45000` the phase is pinned for a whole run regardless of the power-up, identify-to-select or field-off sweeps, while `--off 200000` restores 8 us = one clock steering. Steered onto `6DCD7463`, `CDB9AE8C` and `F9B735D1` and given their recorded answers, the chip returned nothing at all, where an XT57B returns the recorded 64-bit reply; a control sweep of the nonce-to-answer gap from 64 to 304 T0 got no reply at any timing, so it is a refusal and not a timing miss. The nonce stream is family-independent, the answer function is not - reading an XT37 needs one `(nonce, answer)` pair captured against one. All read-only: no write frame and no `--post` script was issued (@claude)
-- `docs/xt37.md` - first contact with an XT37, read-only (no write frame sent). Its channel B is the XT57B's: `XMICRO` acks `5AA5`, `0011` identifies, the 104-bit select returns a 32-bit nonce, and the nonces are windows on one bit stream (`8D2BFF84 << 1 = 1A57FF08`; `442D1A57`'s low half is `1A57FF08`'s high half). What does not carry over is the read-out: a select carrying `XT57` gets an ack and an identify but **no nonce at all**, while the same select with `XT37` gets one in every session, so a chip ignores a foreign family's select and no recorded `(nonce, answer)` pair can authenticate it - reading an XT37 needs one sniffed tool session against the chip, as the XT5F repair did. Bench notes: `--off 20000` loses the XMICRO ack after the first session on this chip (45000 works), and it does answer at the XT57 VVDI base 120140. Car-facing side answers HITAG2, UID `D621FE19` (@claude)
-- `docs/xt57-auth.md` SS4 - **(correction)** the `0011` identify reply is not the five-character string `"XT57X"`. The trailing byte is the CRC-8 of SS7.1 (poly `0x07`, init 0) over the command byte and the four family bytes, which for this family collides with ASCII `'X'`: `CRC8(03 58 54 35 37) = 58` and, on the XT37, `CRC8(03 58 54 33 37) = 26`, both as observed. Nothing downstream depended on the string reading - the reader echoes only the four family bytes into the select and the probe tests just the leading `"XT"` (@claude)
-- `docs/at100.md` SS6c - **(correction)** the device key was said to have been recovered with `tools/hitag2crack/crack5` "from a single `(UID, nR, aR)` triple", which describes no run that can be performed: `ht2crack5` takes two `{nR}{aR}` pairs for one UID and uses the second as a filter (`crack5/ht2crack5.c:821`), while the Autel's fixed reader IV means a tag only ever yields one. Duplicate the pair and the filter is a no-op: it prints the first candidate it reaches and `exit(0)`s (line 832) - for `836BC7C7` that is `58C0916AE748`, which reproduces that tag's `aR` exactly and fails on every other blank. Rebuilt to print all candidates, the one-pair run enumerates 61 831 keys, `9F63A5E8B14B` among them. Two filters each cut that to exactly one, both measured: the `{W}{~W}` self-check on a session carrying 18 commands (so one capture of one tag does suffice, given >=2 commands), and a second blank's `(UID, aR)`, the key being shared. Added `tools/analysis/at100_keyfilter.py`, which runs both. The key itself arrived in this project already known, so SS6c is a verified reconstruction, not a record of the original run (@claude)
-- `docs/at100.md` SS9c - the AT100 config word is mostly decoration. Page `0xFE` stores whatever is written to it verbatim, so the fields had to be tested against the emulation rather than a read-back: with the chip configured to ID13 (whose payload is a literal EM4102 frame, so `lf em 410x reader` is a direct readout of the emulation engine) `b0` and `b3` turn out not to be read at all - mangled singly and together, the tag still answered `0456B307C8` - and of `b2` only bit 0 is, confirmed by two independent one-bit flips (`04`->`05` and `06`->`07` both silence it, while `04`->`06` and `04`->`FC` do nothing). The engine follows `b1`: `b1 = 02` with everything else left at ID13's values stopped the EM output, while `b1 = 01` with `b2 >> 2 = 02` kept it. So the four-block `(b3, g)` partition is not an engine selector and `g` was never a 2-bit field (@claude)
-- Added `lf autel write` warning on pages `0xFB`-`0xFD` - they are live, not an identity stamp, which write tests settled: `0xFB` *is* the UID (write it, power-cycle, and the chip announces the new one in the wake handshake, authenticating with it consistently), and `0xFD:0xFC` is the live 48-bit device key, not a genuineness signature (change one byte of either half and the old key gets the UID then a refused `{nR}{aR}` while the new key opens a full session). Each was tested one page at a time with one byte changed and restored; the chip swept back byte-identical. So an AT100 can be re-keyed and re-UID'd by anyone who can authenticate, which - the key being shared and readable - is anyone. The warning exists because every AT100 command authenticates first, so a key written and then forgotten locks the chip permanently. See `docs/at100.md` SS8b (@claude)
-- Changed `lf autel dump` - prints the whole readable space, all 255 pages `0x00`-`0xFE`, in two columns (`0x00`-`0x7F` beside `0x80`-`0xFE`) so it is 128 rows rather than 255, with a footer counting blank versus used pages. It was printing only the 59 pages the Autel programmer touches, which read as a window onto the chip rather than the whole of it. One reply carries at most `AUTEL_MAX_PAGES`, so a full dump is four READ chunks merged in the client; a chunk that fails names its range instead of printing zeros. `--used` keeps the old short view and still takes a single session (@claude)
-- Changed `lf autel dump` - now also reads pages `0xFB` and `0xFD`, two factory pages the Autel programmer never touches: `0xFB` is the UID and `0xFD` the device key's high 16 bits, so `0xFD:0xFC` is the whole 48-bit `9F63A5E8B14B` in plain sight. Found by sweeping all 256 addresses, which also settled what the dump's curated page list had left open: every address `0x00`-`0xFE` answers a READ, the 196 the Autel never uses all read `FFFFFFFF`, and `0xFF` alone is silent - four READs on it return `Edges count: 0`, and the word a dump prints for it is cipher keystream, reproducible per session position, which is why it is always flagged `?`. So `0xFE` is the last page of memory, not the end of the dump. A write test on all 196 blank pages - each given a distinct value, so one sweep checks existence and aliasing at once - shows every one is real read/write EEPROM, independently addressed with no aliasing, no leakage into the 59 data pages and settable both ways; 392 writes, all verified, and the chip swept back byte-identical to its baseline. So an AT100 has 196 free pages = 784 bytes the Autel never touches. See `docs/at100.md` SS8a (@claude)
-- Added `lf autel` - Autel AT100 programmable transponder support: `list`, `dump`, `read`, `write`, `configure`, `reset`. 18 emulated types, each image replayed byte-for-byte from a decrypted Autel capture. Reads and reconfigures a chip in any emulated type, including the talk-first EM4102 types (ID11/ID12/ID13), which need a wider reader gap than the Hitag default. See `docs/at100.md` (@en4rab)
-- Fixed `lf autel` auth-stage hint - a tag that returns its UID and then ignores `{nR}{aR}` was blamed on a talk-first emulated type, but a wrong `-k` key reaches exactly the same stage; the hint now names both (@claude)
-- Changed `lf autel` session open - a real power-down is tried first instead of the DOUT-only field gap, which a continuously-transmitting chip does not reboot from; a chip emulating ID4C now reads 8/8 where it managed 4/33 (@en4rab)
-- Added `g_hitag_t_low` - the reader's field-off pulse width is now settable at runtime instead of fixed at `HITAG_T_LOW`; `lf autel` uses 12 T0, matching the Autel programmer's own gaps, and restores the default on teardown (@en4rab)
-- Added `lf xhorse` - Xhorse XT27A super-chip support: `info`, `dump`, `configure`, `reset`, `types`; `reset`/`configure` also recover a chip stuck emulating an EM type; `info` identifies XT27B/XT57B (channel B) chips as unsupported. See `doc/xhorse_notes.md` (@CHANGEME)
+- Added `lf paxton` - reader, decode, clone and sim for Paxton Net2 / Switch2 on Hitag 2, `lf hitag` and `lf search` use its decoder, `decode -b` decodes reader clock and data frames (@iceman1001)
+- Added `lf paxton view` and Paxton Switch2 pack dumps in `traces/paxton` (@iceman1001)
+- Changed `lf paxton clone --id` - writes pages 4-5 only and keeps the tag's pages 6-7 (@iceman1001)
+- Fixed Paxton lua / python scripts - Net2 detection by the F sentinel with parity, Switch2 shows card number and token, EM4102 only for user tokens (@iceman1001)
+- Fixed PM5 `hw bwm upgrade` over WiFi stalling with power save on - no downclock while the BWM link is receiving (@wiillk3)
+- Fixed `hf topaz wrbl` - a write to block 15 of a Topaz 512, which holds lock and OTP bits, always failed (@matrix)
+- Added PM5 USB host on the side port for the devices the PM5 powers, shown in `hw status`, `SKIP_USB_HOST=1` leaves it out (@matrix)
+- Changed PM5 iCS Decoder - a driver of the USB host of the side port, built only with `PLATFORM_EXTRAS=ICSD`, `hw pm5 icsd status` shows the USB ID, `raw` sends any line to either decoder (@matrix)
+- Fixed `hw pm5 icsd` - the Nikola T. Lab iCS Decoder (CH341 serial chip) did not answer, `rd` now returns its card records and the commands it does not have are not sent to it (@matrix)
+- Fixed PM5 Flipper link - after a start with a USB device on the side port, a Flipper plugged in later stayed on `Connecting` (@matrix)
+- Changed flashing - a flash that fails while writing leaves the device in the bootloader to flash again, instead of resetting into the half-written image (@wiillk3)
+- Fixed bootrom flashing an image shifted after an interrupted flash, which left the device unbootable - a new flash session drops the half-sent unit (@wiillk3)
+- Fixed PM5 flashing over BLE/WiFi failing its CRC verify - the bootrom dropped `CMD_FLASH_CRC` from the BWM link, so the device stayed in the bootloader (@wiillk3)
+- Changed firmware flashing - images that fit the first 256KB flash bank (`PLATFORM_SIZE=256`) are written one bank at a time, as before dual plane (@antiklesys)
+- Fixed PM5 AT32 USB host drivers - descriptors checked against their length, the IN packet after a short packet is no longer lost, a port reset on the host timer for the drivers that ask for it (@matrix)
+- Changed firmware flashing on SAM7S512 devices - both flash banks are programmed at the same time and the result is CRC checked, ~13s to ~7s on an RDV4; `PM3_FLASH_DUALPLANE=0` turns it off (@antiklesys)
+- Added flash verify after every flash - by a CRC32 from the bootrom, or by reading the flash back with older bootroms (@antiklesys)
+- Changed `hf iclass legrec` - rejects an `--index` + `--loop` past the key space, `--est` stops at the key space and says when no weak key is found (@iceman1001)
+- Fixed `hf iclass legrec` - the key-block generator chose the ending bits with `index / 16383` while the mid bits cycled every 16384, skipping 70 keys (@antiklesys)
+- Changed the Hadouken animation during firmware flashing - the fighter charges, holds and fires as the device writes each segment (@antiklesys)
+- Changed firmware flashing - the bootrom programs the last page of each packet while USB carries on, and the client waits less around the reboot; ~16s to ~13s on an RDV4 (@antiklesys)
+- Changed bootrom - serves USB while it waits after enabling it, the bootloader port appears in ~0.05s instead of ~5.6s on Windows (@antiklesys)
+- Changed firmware flashing over USB to be faster - ~30s to ~22s on an RDV4, ~1s less on PM5, most of the gain needs the new bootrom (@antiklesys)
+- Fixed `hf mfu wrbl`, `restore`, `ndefwrite`, `ndefformat`, `hf jooki clone` - a failed write was reported as a timeout (@matrix)
+- Fixed `hf mfu eload`, `restore`, `view`, `amiibo` and `hf jooki sim` - a plain MFU dump leaked its buffer (@matrix)
+- Fixed `hf jooki sim` - the first UID byte was read as flags: with 0x20 set the simulation ended at the first I-block (@matrix)
+- Fixed `hf jooki sim` - on a PM3 page 35 was not uploaded, and pages 36-44 kept the previous emulator memory (@matrix)
+- Fixed `hf jooki sim` - without `-b` it replaced the loaded token with an empty one; <Enter> took up to 1.5 s (@matrix)
+- Fixed `hf jooki decode` and `hf jooki sim -b` - an invalid base64 parameter gave a fixed UID instead of an error (@matrix)
+- Fixed `hf jooki clone --b64` - it always failed with `Wrong data length`; given with `-d` it is now refused (@matrix)
+- Fixed `hf st25ta sim` - a standard reader got `90 00` without data, the IKEA lock's read got the whole loaded message whatever its Le (@matrix)
+- Fixed `hf st25ta ndefread` - the NDEF message was read as 27 bytes whatever its length, and `-f` saved bytes past the answer (@matrix)
+- Fixed `hf st25ta sim` - without arguments it printed the help instead of using the UID loaded by `hf st25ta eload` (@matrix)
+- Added `lf nedap auth` - XS reader authentication with master keys, card keys or direct challenges (@gentilkiwi)
+- Added `hf felica dump --ns` - no save option, skips writing the JSON dump file (@iceman1001)
+- Fixed `hf secc sim` - a 7 or 10 byte UID could not be selected, cascade levels 2 and 3 got no answer (@matrix)
+- Fixed `hf secc sim` - it did not start with a full trace, and on a PM3 right after an LF command the reader got no answer (@matrix)
+- Fixed `hf secc sim` - the client did not exit when the USB link dropped, and stopped the device up to 1.5 s after <Enter> (@matrix)
+- Changed `hf 14a sniff` and `hf thinfilm sniff` - the device takes USB only while no frame is being decoded (@iceman1001)
+- Changed `hf topaz sniff` - <Enter> stops it too (@iceman1001)
+- Changed `hf 14b sniff` - <Enter> stops it too; the device takes USB only while no frame is being decoded (@iceman1001)
+- Fixed PSK carrier detection - fc/2 with phase shifts on most bits (e.g. some IDTeck IDs) was taken for fc/3 and `lf idteck demod` failed (@iceman1001)
+- Fixed PM3 LF simulation - PSK fc/2 sims gave no subcarrier when the reader sat near the coil's ~124 kHz resonance; at a configured carrier up to 129 kHz the coil now switches 1.3 - 2 us after the field edge (@iceman1001)
+- Fixed `hf iclass sim`, `hf thinfilm sim`, `lf indala sim`, `lf io sim` and `lf idteck sim` - the client returned, left the device simulating on <Enter> or ignored <Enter>; they now wait for the pm3 button or <Enter> and stop the device (@iceman1001)
+- Fixed `hf 14b sim` - the client returned at once and its next command or exit stopped the simulation; it now waits for the pm3 button or <Enter> (@iceman1001)
+- Fixed `lf nedap clone` - reuse the corrected identity encoder and write only the blocks needed for 64-bit or 128-bit identities (@gentilkiwi)
+- Fixed `lf nedap sim` and `LF_NEDAP_SIM` - share identity encoding with customer-dependent digits, six-digit formats and the full extension CRC; send the generated bit length (@gentilkiwi)
+- Fixed `lf nedap` decoding - customer-dependent digit offset, six-digit identities and full CRC validation of 128-bit identities (@gentilkiwi)
+- Fixed LF simulation - check USB and button stops while the reader clock is active (@gentilkiwi)
+- Fixed AT91 SSC DMA - discard the pending next buffer when starting a single receive transfer (@gentilkiwi)
+- Fixed AT91 timers - retry unstable RTT reads and microsecond counter reads spanning a rollover (@gentilkiwi)
+- Changed `lf search` - on PM5, when nothing matches at the configured carrier, chip check included, it probes the other LF carriers (125/134/250/375/500 kHz) and decodes the strongest (@klks)
+- Fixed Hitag S chip detection - the UID is confirmed with a SELECT, so a tag streaming its ID (e.g. EM4100 on another carrier) no longer passes for Hitag S (@klks)
+- Changed PM5 antenna band now follows the LF carrier (125/134/250/375/500 kHz) on every LF command (@klks)
+- Fixed PM5 CMake builds with CEP enabled: include the missing USB host sources (@gentilkiwi).
+- Fixed FPGA `hi_flite` - bit sync armed on a mid-bit edge of reader frames, decisions ran half a bit off and reader frames were sniffed with bit errors; PM5, PM3 and iCopy-X images rebuilt (@iceman1001)
+- Changed `hf felica litesim` - runs on the `hf felica sim` engine as an empty NDEF Lite-S; answers polling only for 88B4, 12FC and FFFF and reads return the requested block (@iceman1001)
+- Changed `hf felica sniff`, `hf felica sim`, `hf felica litesim` and FeliCa reader - frames with a bad CRC are logged and flagged in the trace instead of dropped; litesim logs reader frames and its replies as tag frames (@iceman1001)
+- Changed `hf felica sniff` - no frame or trigger limit by default, sniffs until button or <Enter> like the other sniffers; `-t` removed, `-s` stops after N frames (@iceman1001)
+- Fixed `hf 14b` reader - a sample on the SOF phase flip restarted the reference training, the reference came out inverted and the frame was lost (@iceman1001)
+- Fixed `hf iclass encode --bin` - 64 bits, or a char that is not 0 or 1, gave a wrong block 7; both are refused (@matrix)
+- Fixed `hf iclass encode` - `--bin` given with `-w`, `--fc`, `--cn` or `--issue` silently wrote the `--bin` value; now refused (@matrix)
+- Fixed `hf iclass encode` - only block 9's result was returned, a failed block could end with success; now stops at the first failed block (@matrix)
+- Changed `hf 14b info` - dual tech Picopass cards print the same tag information and fingerprint as `hf iclass info` (@iceman1001)
+- Fixed `hf 15 sniff`, `hf 14b sniff` and `hf iclass sniff` on PM5 - account for the inverted HF ADC when decoding reader commands (@adrian-stepien)
+- Fixed `hf iclass chk` - the CHECK waits for the answer to the READCHECK, one CHECK a key instead of two, 30% less time (@matrix)
+- Fixed `hf iclass rdbl` - a failed read is reported without `--verbose` too (@matrix)
+- Fixed `hexstr_to_byte_array()` - detected bad hex chars by left-shifting -1, undefined behaviour (@antiklesys)
+- Fixed MCT dump loading - leaked its buffer when a read failed, now shares the EML loader (@antiklesys)
+- Fixed `hf 14b apdu` - a tag answer with a bad CRC could toggle the reader's block number, the next APDU then went out with the wrong one (@iceman1001)
+- Fixed `hf 14b apdu` - a broken tag frame starting with Fx was taken as S(WTX), its WTXM held the device up to 5 s and the client reported "reply timeout" (@iceman1001)
+- Fixed `hf 14b` reader - long tag frames failed, the subcarrier phase drifts away from the reference in them; the RDV4 receive loop also had no cycles to spare (@iceman1001)
+- Fixed `hf iclass sim` - blocks the reader may not read, and the UPDATE of a key, answer FF, as the PicoPass 2KS datasheet says (@matrix)
+- Fixed `hf iclass sim` - CHECK answers only the right reader MAC, a failed Kc CHECK and PAGESEL drop the rights (@matrix)
+- Fixed `hf iclass sim` - READ and READ4 addresses wrap on a 2K page instead of reading past it (@matrix)
+- Fixed `hf iclass sim` - UPDATE needs the right CHECK and signature, the e-purse changes stage, as the PicoPass 2KS datasheet says (@matrix)
+- Fixed `hf iclass sim` - READCHECK answers any block and feeds the next CHECK, as the PicoPass 2KS datasheet says (@matrix)
+- Fixed `hf iclass sim` - every mode stops on Enter or on a client command (@matrix)
+- Fixed `hf iclass sim` and `hf 15 sim` - the receiver no longer writes past its buffer and keeps its DMA running (@matrix)
+- Fixed `hf 15 sim` - Enter stops the simulation while the device prints, and an error of the device is reported (@matrix)
+- Fixed `hf iclass` - `tagsim`, `esetblk`, `encode --emu`, `configcard` and `sam -f` stop on a failed emulator memory write (@matrix)
+- Added `hf 14b sim` APDU answer chaining - answers longer than the reader's frame go in chained I-blocks, up to 2048 bytes (@iceman1001)
+- Added `hf 14a sim` APDU forwarding to the client for ISO 14443-4 emulation, S(WTX) while the client works, example `script run hf_14a_simapdu` (@iceman1001)
+- Fixed `hf 14b` reader traces - times were a quarter of the carrier periods `hf 14b list` shows (@iceman1001)
+- Fixed `hf 14b sim` - it listened only once the field measured over 4 V, after a short reader session had sent its frames; another pm3 never read it (@iceman1001)
+- Changed Lua `bin.unpack` - integer formats return Lua integers, not floats (@iceman1001)
+- Fixed `hf mf chk` - key chunks exceeded the frame size of AT91 devices, every chunk aborted before sending (@zzqsld)
+- Added `hw cep logic` - PM5 CEP bus byte/timestamp logger, opt-in via `PLATFORM_EXTRAS=CEPLOGIC`, fetch as a VCD file or a decoded data table (@NielDK)
+- Added `hf 14b sim` APDU forwarding to the client for ISO 14443-4 emulation, S(WTX) while the client works, example `script run hf_14b_simapdu` (@iceman1001)
+- Fixed `hf iclass dump` and `HF_ICECLASS` - on a PM5 READs left too early and were sent twice, they now wait 300 us (@matrix)
+- Fixed PM5 CEP replies starting during an idle poll or timing out before payload transfer (@adrian-stepien)
+- Fixed PM5 BWM commands timing out after idle - wait for the BWM to answer before sending the command (@adrian-stepien)
+- Fixed PM5 FPGA commands - no SPI setup before each one, the 14a reader listens and the 14a simulation answers 19 us sooner (@matrix)
+- Fixed `hf iclass/seos/mf/mfdes sam -v` - a HID SAM with ATR `3B95978011FC47726163653D` is no longer refused (@matrix)
+- Fixed PM5 USB sample streaming - dropping a stream did not clear the pending packet count of the endpoint (@matrix)
+- Fixed `hf iclass sim` - READ, READ4, UPDATE and PAGESEL with a wrong CRC are no longer answered (@matrix)
+- Fixed `hf iclass sim` - in non-secure mode PAGESEL takes only the pages the card has, reads and writes no longer go past the emulator memory (@matrix)
+- Fixed `hf 14a simaid` and `hf seos sim` - S(DESELECT) is answered with the same block and no longer ends the simulation (@matrix)
+- Fixed `hf 14a simaid` and `hf seos sim` - an I-block with a CID gets an answer again (@matrix)
+- Fixed `hf 14a simaid` and `hf seos sim` - an HLTA after RATS no longer ends the simulation (@matrix)
+- Fixed `hf seos sim` - the error answers to an I-block without CID no longer carry an extra 00 byte (@matrix)
+- Fixed `hf secc sim` - S(DESELECT) is answered (@matrix)
+- Fixed `hf mfdes sim` - after S(DESELECT) the card is halted and WUPA activates it again (@matrix)
+- Fixed `hf mfdes sim` - S(DESELECT) with a CID is answered with the same block (@matrix)
+- Fixed `hf mfdes sim` - the R(ACK) to an R(NAK) with a CID carries the CID (@matrix)
+- Fixed `hf 14a simaid`, `hf seos sim` and `hf secc sim` - ISO/IEC 14443-4 blocks are answered only after RATS and with a valid CRC (@matrix)
+- Fixed `hf 14a simaid`, `hf seos sim` and `hf secc sim` - R-blocks are answered (ISO/IEC 14443-4 rules 11 and 12), so a reader's R(NAK) presence check keeps the card (@matrix)
+- Fixed `hf 14a simaid` and `hf seos sim` - PPS is answered only when it is valid and the first frame after the ATS (@matrix)
+- Fixed `hf 14a simaid` and `hf seos sim` - the chained command warning is printed for chained I-blocks only (@matrix)
+- Fixed `trace list -t iclass` - `CHECK SUCCESS` was also put on the answer to a READ or READ4 after a CHECK the card did not answer, now only on the 4-byte card MAC that answers the CHECK (@matrix)
+- Fixed I2C reads - a bus timeout no longer counts as a good read (PM5 CEP, antenna and EEPROM chips, RDV4 SIM module) (@matrix)
+- Added `hw rtttl` - play an RTTTL string or file on the PM5 buzzer, with a shared parser and a reusable firmware playback API (@cansacha)
+- Fixed `hf 14a sniff` and `hf thinfilm sniff` - PM5: a sniff that fell behind once no longer stays deaf, the AT32 DMA is re-armed (@cmac-chris)
+- Added `hf topaz sim` - simulates a Topaz 96 or a Topaz 512 from a dump file (@matrix)
+- Fixed the ISO14443-A simulations and sniffing - the Miller decoder did not find a start bit whose pause shows in one sample, split or a sample late, and did not take a 3 tick pause shifted right (@matrix)
+- Fixed the ISO14443-A simulations on the PM3 boards with an XC2S30 - a reader frame read late by the ARM got a start time 128 carrier periods late (@matrix)
+- Fixed the trace of the ISO14443-A simulations - a reader frame of 57 bytes and more got wrong times (@matrix)
+- Fixed `hf sniff` - keep the full capture length, download every sample and stop on host abort while waiting for a trigger (@adrian-stepien)
+- Fixed `hf sniff` sample reduction - correct min, max and average, default to one sample pair and reject invalid skip ratios (@adrian-stepien)
+- Fixed `hf 14a sim -t 10` - a SELECT of an application the tag does not hold got `90 00`, it now gets file not found, `6A 82` (@matrix)
+- Fixed `hf 14a sim -t 10` - every block that is not one of the lock's three got `90 00`, R-blocks, chained I-blocks, S(DESELECT) and the CID are now handled as on the other types (@matrix)
+- Removed `sim011.bin` - `sim023.bin`, only the latest SIM module firmware `sim024.bin` is shipped. Older ones are in the git history (@iceman1001)
+- Fixed `hf search` AID hints - a decoy SELECT detects cards answering any AID (DESFire EV2) and shared hints print once (@iceman1001)
+- Fixed `lf t55xx resetread` on PM5 - wait for the full capture and download it without truncating its length to 16 bits (@adrian-stepien)
+- Fixed T55xx reads - packed LF sampling settings were applied to raw block captures, corrupting detection and reads (@adrian-stepien)
+- Fixed `hf felica` on PM5 - use shallow ASK modulation on `pwr_oe1`, sync TX timing to `ssp_cnt`, add post-TX RX blanking, and extend SSC frame sync (@ree-ce)
+- Fixed `hw status` transfer rates - count successful sends and report the frame size for the active link (@adrian-stepien)
+- Fixed LF simulation uploads - lengths beyond device memory or the 16-bit wire format are capped with a warning, simulation stops on upload errors (@adrian-stepien)
+- Fixed PM5 BWM settings - charge, voltage and capacity commands could hang if a preceding RF operation stopped the timing counter (@adrian-stepien)
+- Fixed `lf hitag reader` on PM5 - the first UID read could miss the tag after `hw tune` (@adrian-stepien)
+- Fixed `hw bwm upgrade` - send the final reply before rebooting the BWM so the client can request the PM5 reset over BLE or Wi-Fi (@adrian-stepien)
+- Fixed `hw bwm upgrade` - report an unknown update result when the final reply times out (@adrian-stepien)
+- Fixed `hw bwm upgrade` - keep the BLE connection open during the upload (@adrian-stepien)
+- Fixed PM5 CEP - a long PM5 command could make the Flipper lose its connection even while it was still polling (@adrian-stepien)
+- Added PM5 CEP USB host CDC support for ICS/ICSD decoders (hw pm5 icsd) (@Dysonian-Lab)
+- Fixed PM5 CEP handshakes - receive Flipper bytes even while the attach check is waiting for its next poll (@adrian-stepien)
+- Fixed PM5 CEP - receive Flipper commands during attach checks and reject bad frame lengths without losing the next command (@adrian-stepien)
+- Fixed PM5 CEP - accept Flipper commands whose length starts with 0x55 (@adrian-stepien)
+- Fixed PM5 power save - keep the CEP and BWM UARTs and the timing counter at their configured rates when the core changes speed (@adrian-stepien)
+- Fixed `hw ping` - return errors for timeouts, device errors, wrong response lengths and mismatched echoes
+- Fixed `lf search` - stop on acquisition or sample download errors instead of decoding an earlier capture
+- Fixed sample downloads - bound offset reads to remaining device memory and use heap buffers for large PM5 captures
+- Fixed `hw timeout` on macOS and Linux - keep POSIX timeouts valid at 1000 ms and above
+- Fixed `hf 14a sim` - a SELECT by AID got `90 00` whatever the AID, it now gets file not found, `6A 82` (@matrix)
+- Fixed `hf 14a sim` - an R-block without a CID got no answer and one with a CID a fixed one, they now follow rules 11 and 12 of ISO/IEC 14443-4 (@matrix)
+- Fixed `hf 14a sim` - a chained I-block without a CID got no answer, it now gets an R(ACK), as one with a CID does (@matrix)
+- Fixed `hf 14a sim` - S(DESELECT) was answered with `CA 00`, it is now answered with the block received (@matrix)
+- Fixed `hf 14a sim` - any frame starting with `D0` got the PPS answer, now only a PPS request right after the ATS gets it (@matrix)
+- Fixed `hf 14a sim` - a PPS request with a CID got no answer, it is now answered with the same CID (@matrix)
+- Fixed `hf 14a sim` and `hf 14a simaid` - the ATS of `-t 3` offered bit rates above 106 kbit/s, which the simulation cannot do, they are no longer offered (@matrix)
+- Fixed `hf 14a sim`, `hf 14a simaid` and `hf seos sim` - every second REQA got no answer, so a reader that repeats its REQA did not read the simulation (@matrix)
+- Fixed `hf 14a sim` and `hf 14a antifuzz` - a stop command was not seen while a reader kept polling (@matrix)
+- Fixed `hf 14a sim` - the ATQA and the ATS could keep bytes of the simulation run before (@matrix)
+- Fixed `hf 14a simaid` - `<Enter>` did not stop the simulation, only the button did (@matrix)
+- Fixed `hf mfu info` - my-d type names no longer print a stray byte for the trademark sign (@iceman1001)
+- Fixed Nextfare / Go card parser - taps and top ups sorted by date, newest first; Go card journey shown as its tap on time, which is what the field holds (@iceman1001)
+- Changed transit parsers - section headers padded to one width so the dashes line up (@iceman1001)
+- Changed Nextfare / Go card parser - money in red when negative, green when positive, ticket type in yellow, cyan section headers; tap amounts are shown from the card side, the held back fare negative and the refund positive (@iceman1001)
+- Changed `hf mf autopwn` - execution time is printed before the transit parser output; elapsed times in autopwn, nested, darkside, chk, brute and similar commands are shown in minutes / hours when long (@iceman1001)
+- Fixed `hf mfdes dump` - without arguments it printed the help instead of dumping, `chk -j` now hints at `dump --keys` and a card without applications says so (@iceman1001)
+- Added `Tecom26` Wiegand format, H10301 layout as found on TECOM Hitag 2 cards (@iceman1001)
+- Added TECOM Hitag 2 decoding to `lf hitag read`, `dump`, `view`, `eview` - site code, card number and Tecom 26-bit Wiegand (@iceman1001)
+- Changed `lf search` - chip type detection runs before the slow Motorola and COTAG reads, a Hitag 2 is found in 1.4 s instead of 7 s (@iceman1001)
+- Fixed `lf motorola reader` - it printed nothing when no tag was found and sampled too short to always see two preambles (@iceman1001)
+- Fixed `hf 15 sim` - GET_MULTIPLE_BLOCK_SECURITY_STATUS for all 256 blocks of a 256 page tag looped forever past the reply buffer (@iceman1001)
+- Changed `hf 15 rdbl`, `rdmulti` and `dump` - a tag that answers error 0x03 to the OPTION flag is read again without it (@iceman1001)
+- Changed `hf 15 rdbl`, `rdmulti` and `dump` - a tag that ignores the OPTION flag gets its lock status from GET_MULTIPLE_BLOCK_SECURITY_STATUS (0x2C) (@iceman1001)
+- Fixed `hf 15 rdbl`, `rdmulti` and `dump` - a tag that ignores the OPTION flag and sends no lock status had its first data byte shown as lock and `dump` rejected every block (@iceman1001)
+- Fixed `hf gallagher clone` - the client took the value of `-n`, `--sector` and `--cadsector` from the next option, crashed with `-n` and could read past a heap buffer (@matrix)
+- Fixed `hf gallagher clone -c` - the MES had the UID unreversed, a blank card got no readable MAD, a Gallagher MAD was not updated, sectors 17-31 were left out of MAD2 and no CAD was written (@matrix)
+- Fixed `hf 15 sim` - a short `-t` ended up to 500 ms late, a lost connection kept the client waiting and a pm3 that did not stop was reported as done (@Msprg)
+- Fixed `hf topaz dump` - the memory size comes from HR0 as the data sheets say, the capability container made it read less or more than the tag holds (@matrix)
+- Fixed `hf topaz dump` - the trace kept only the read of the last segment, it now holds the whole dump (@matrix)
+- Changed `hf topaz dump`, `hf topaz view` - the dynamic blocks are printed in upper case, as the static ones (@matrix)
+- Fixed `hf topaz dump`, `hf topaz view` - the dynamic lock marks come from the tag's Lock Control TLVs, they were always `n` or came from an earlier `hf topaz info` (@matrix)
+- Fixed `hf topaz info`, `hf topaz dump` - the lock areas of a tag read before no longer carry over (@matrix)
+- Fixed `hf topaz dump`, `hf topaz view` - a lockable area starts past the lock bits and the reserved memory, on a Topaz 512 at block 10h (@matrix)
+- Fixed `hf topaz dump`, `hf topaz view` - a lock bit is read only inside its lock area and the tag memory, a Lock Control TLV could point outside the memory (@matrix)
+- Removed `-f` from `hf topaz info` - it saved nothing, `hf topaz dump` saves the tag (@matrix)
+- Fixed `hf topaz wrbl` - a write to block 14 was reported failed when the block already had a bit that the data does not set (@matrix)
+- Fixed `lf t55xx read`, `lf t55xx dump` - a block 0 write, `lf t55xx config -c`, `chk`, `bruteforce` and `recoverpw` end the password confirmation from `lf t55xx detect` (@mfcarroll)
+- Changed `lf t55xx read`, `lf t55xx dump` - warn if run without `-p` while the password confirmation from `lf t55xx detect` holds (@mfcarroll)
+- Fixed `script list` - preserve complete directory paths and free skipped directory entries
+- Fixed `hf legic sim` on PM5 - the tail of the tag's own last bit on `ssp_din` was taken for the start of the next reader command (@Msprg)
+- Fixed `hf 15 sim` - `<Enter>` now aborts it (@Msprg)
+- Fixed `lf read` and `lf sniff` streaming - now gives correct lengths for packed or decimated captures (@adrian-stepien)
+- Fixed triggered `lf read` and `lf sniff` - samples were discarded while switching between the first 32-byte read and the rest of the capture (@adrian-stepien)
+- Fixed packed LF sample streaming - reused packet buffers kept old bits and corrupted subsequent samples (@adrian-stepien)
+- Fixed `hf mfu dump` - a bad read CRC was ignored when debug logging was disabled (@adrian-stepien)
+- Fixed loading dumps from SPIFFS into emulator memory - mount SPIFFS before loading and reject files larger than the emulator buffer (@adrian-stepien)
+- Fixed NDEF TLV parsing - a TLV longer than the data was decoded past the buffer, and `ndefread -f` saved bytes past it (@matrix)
+- Fixed PM5 USB sample streaming - the buffer index became 255 after the first packet and wrote outside the two buffers (@adrian-stepien)
+- Fixed PM5 USB sample streaming - the stream was treated as finished while its final packet was still pending (@adrian-stepien)
+- Changed the PM3, PM3 Ultimate and iCopy-X FPGA images - rebuilt from the current sources (@matrix)
+- Fixed `hf legic sim` - a host abort stopped it only after up to 80 s(@Msprg)
+- Fixed `hf topaz dump` - the NDEF was decoded over 476 bytes from block 1, past the static memory, instead of over the data area of the tag (@matrix)
+- Fixed `hf topaz dump` - when the dynamic memory could not be read, the file was still saved, with zeros for the blocks not read, and the command returned success (@matrix)
+- Fixed `hf topaz dump` - the error for a dynamic memory segment that could not be read printed the segment number as a block number (@matrix)
+- Fixed `hf gallagher reader -c` - it read sector N * 4 instead of the sectors the MAD lists with AID 0x4812  (@matrix)
+- Fixed `hf gallagher reader` - with `-@` it stopped after one read, with `-c` it checked the MES block with a zeroed site key and no CSN (@matrix)
+- Added HAL for I2C and SmartCard
+- Fixed `hf topaz dump` - the json of a dynamic memory tag held a wrong UID, HR and size, the blocks shifted and no dynamic memory (@matrix)
+- Fixed `hf topaz dump` - a capability container giving more than 512 bytes of memory overflowed the buffer the dump is saved from (@matrix)
+- Changed `hf topaz dump` - the .bin of a static memory tag is its memory, as for a dynamic memory tag, not the client's topaz_tag_t (@matrix)
+- Fixed `lf hitag htu dump` - the json had no UID and ICR, the save callback that adds them was never called (@matrix)
+- Fixed `hf topaz view` - the `.bin` of a dynamic memory tag was read as the one of a static memory tag: its blocks came out shifted by 12 bytes, without the dynamic memory (@matrix)
+- Fixed `hf topaz view` - the lock bits, the capability container and the NDEF it printed were those of the last tag read, and the dynamic memory was read from the tag on the antenna (@matrix)
+- Fixed `hf topaz view` - the NDEF was decoded over 476 bytes from block 1, past the static memory, instead of over the data area of the tag (@matrix)
+- Fixed `hf topaz view` - a json lost its dynamic memory and HR, the broken json of a dynamic memory tag is refused (@matrix)
+- Fixed PM5 as a HF reader - the sample stream from the FPGA could come back one bit off after a mode switch (@Msprg)
+- Fixed PM3 `hf 14b sim` - the timer of the FPGA simulator ran on while the ADC idled below its high level and cut the SOF of reader frames short, needs rebuilt FPGA images (@matrix)
+- Fixed `lf hid demod` - a few extra bits ahead of a preamble decoded as another card, the frame shifted by those bits (@mfcarroll)
+- Fixed `hf iclass liberate` - its writes were sent without authentication, so an iCopy-X card kept its key (@matrix)
+- Fixed `hf topaz dump`, `hf topaz info` - without a tag `dump` printed nothing and `info` only its title, now `no tag found` (@matrix)
+- Fixed `hf topaz info` - the minor version of the capability container was always printed as 0 (@matrix)
+- Fixed `hf topaz info` - the access byte of the capability container was also printed as feature bits that a Type 1 tag does not have (@matrix)
+- Fixed `hf topaz raw` - its message named `hf 14 raw --topaz`, a command that does not exist, instead of `hf 14a raw --topaz` (@matrix)
+- Fixed `hf iclass/seos/mf/mfdes sam -v` - the hint `lf hid clone -w H10301 --bin` is refused, now `lf hid clone --bin` (@matrix)
+- Fixed `hf mf view`, `hf mf dump` and `hf mf mad -f` - a HID credential was decoded with its sentinel bit, so the wrong Wiegand formats were listed (@matrix)
+- Use updated fork of AmiiboAPI and update amiibo database (@tpglitch)
+- Fixed `hf 14b sim` - the answer left after a fixed 76 us instead of a TR0 counted from the reader's EOF, an SSC reset dropped the first TR1 byte and the subcarrier stayed on after the EOF (@matrix)
+- Fixed `hf 14b sim` - the field was measured with 32 ADC readings before every listen, a reader frame sent meanwhile was not received (@matrix)
+- Fixed `hf 14b sim` - ATTRIB was answered with CID 0 whatever CID the reader assigned (@matrix)
+- Fixed `hf 14b sim` - REQB, WUPB, HLTB and ATTRIB were answered in states and for PUPIs a PICC stays silent in, and frames with a wrong CRC were answered (@matrix)
+- Fixed `hf 14b sim` - R(NAK) presence checks and S(DESELECT) got no answer, a PC/SC reader lost the tag right after reading it (@matrix)
+- Fixed `hf 14b sim` - a client command stops the simulation at once, it used to go on until the button or the next reader frame (@matrix)
+- Fixed `hf 14b sim` - the trace has the times of the reader frames and of the answers, they were all 0 (@matrix)
+- Fixed PM5 `hf 14b sim` - a timer of the FPGA simulator forced the receive line high every 302 us and cut the SOF of reader frames short, needs a rebuilt FPGA image (@matrix)
+- Fixed PM5 `hf 15 sim`, `hf iclass sim` and `hf 14b sim` - the FPGA simulator read the inverting HF ADC with the PM3 levels and received no reader command, needs a rebuilt FPGA image (@matrix)
+- Fixed PM5 `hf iclass sim` - a byte left in the SPI port was modulated ahead of the answer to IDENTIFY, so the tag was selected only after up to 19 tries instead of 2 (@matrix)
+- Fixed PM3 `hf 15 sim` and `hf iclass sim` - the FPGA set the frame on the edge that samples it, needs rebuilt images (@matrix)
+- Fixed PM5 `hf tune` and other HF field measurements after a 14a simulation - the RSSI ADC was left stopped on an overflow and the device hung (@matrix)
+- Fixed `hf mf sim` and `hf mfdes sim` - a stop command timed out while a reader kept polling or dropped its field (@matrix)
+- Fixed `hf mfu pwdgen` - the Philips Toothbrush row had a stray column separator and sat out of line with the other rows (@pkilar)
+- Fixed `hf topaz rdbl`, `hf topaz reader`, `hf topaz info`, `hf topaz dump` - a tag answer that was missing or short was taken as read, so the UID or the blocks came out as zeros (@matrix)
+- Changed `mem spiffs remove`, `rename` and `copy` - they now report what the device ran into, instead of a bare `errno -10002`, and no longer print `Done!` when nothing happened (@iceman1001)
+- Fixed `mem spiffs remove`, `rename` and `copy` - the file name was sent with uninitialized bytes behind it, so the device looked for a name with stack garbage appended and failed with `SPIFFS_ERR_NOT_FOUND` (@iceman1001)
+- Fixed `hf topaz rdbl`, `hf topaz wrbl` - a block number above 255 was cut to 8 bits, so `--blk 256` read or wrote block 0 (@matrix)
+- Fixed `hf mf nack` - a sync period computed below 8 hung the firmware until the watchdog reset the device (@matrix)
+- Fixed `hf topaz view` - a json dump was loaded with its blocks 8 blocks apart, past the buffer, and then refused (@matrix)
+- Fixed the Topaz json dump loader - it did not check that the tag fits the buffer: a Topaz json given to a command with a smaller one, `lf hitag view` for one, overflowed it (@matrix)
+- Fixed `hf topaz info` - the search for the lock and reserved memory TLVs had no end, so on a tag without an NDEF message TLV it read past the tag memory (@matrix)
+- Fixed `hf 15 sim` - without `-u` and with no emulator memory, it printed a UID of zeros and `Done!` instead of an error (@matrix)
+- Fixed emulator memory reads and writes - an offset and length whose sum wrapped at 32 bits passed the bound check and accessed memory outside the emulator memory (@matrix)
+- Fixed `hf 15 eload` - when the device had no room for the emulator memory, it wrote nothing and still printed `Done!` (@matrix)
+- Fixed `lf t55xx` commands - the help texts of the downlink options leaked on every call (@matrix)
+- Fixed `lf t55xx dump` - when page 0 was not read in full it returned success, without saving or saying so (@matrix)
+- Fixed `hf 14b dump` - an SR dump whose system block could not be read was saved with zeros in its place instead of failing (@matrix)
+- Fixed `hf 14b dump` - a saved SR dump returned an error (@matrix)
+- Fixed `hf legic esave` - its buffer was never freed (@matrix)
+- Fixed `lf hitag hts reader` / `lf hitag htu reader` - `hitag_setup_fpga()` idled for tens of ms with the reader field already up, so a tag in public (TTF) mode was mid transmission when the first command went out and never answered (@mishamyte)
+- Fixed `lf search` / `lf t55xx p1detect` - the bare 8-bit ACL anchor matched unrelated LF signals by chance, so EM4100 reads gained a bogus `Chipset... T55xx` line and Hitag 2 / Hitag S / Hitag micro were reported as T55xx instead of their real chipset (@mishamyte)
+- Fixed `lf em 410x` / `lf search` - EM410x decode could read past the end of the demod buffer (@mishamyte)
+- Fixed `hf 15 rdbl` - the tag errors 0x0F and 0x10, as past the end of the memory, are shown instead of nothing (@matrix)
+- Fixed `hf 15 rdbl` - blocks of more than 8 bytes are printed in full instead of their first 8 bytes (@matrix)
+- Fixed `hf 15 sim` - a request of flags and command only, such as an unaddressed GET SYSTEM INFORMATION, failed the CRC check and got no answer (@matrix)
+- Fixed `hf 15 sim` - the first answer left 17 ms late, the CRC table was built on the first command (@matrix)
+- Fixed `hf iclass eload` - a failed emulator memory write, for example with the device memory full, is reported instead of `Done!` (@matrix)
+- Fixed `hf iclass eload` - only the first 620 bytes of the file were written when the device had to load the FPGA bitstream first, as after power-up (@matrix)
+- Fixed `hf 15 sim`, `hf iclass sim` - the command receiver was slower than the FPGA's samples, answers left up to 30 ms late and `hf 15 sim` was not read (@matrix)
+- Fixed `hf 15 raw` - without `-a` right after power-up or after an LF command it hung the device until the watchdog reset it (@matrix)
+- Fixed `hf 15 raw` - a frame too long for the device's send buffer overwrote the stack and halted the device, it is now refused (@matrix)
+- Fixed `hf 15 rdmulti` - the tag errors 0x0F and 0x10, as past the end of the memory, are shown instead of nothing (@matrix)
+- Fixed `hf 15 rdmulti` - printed bytes the tag never sent, past the answer buffer for a large `--bs`, now only received blocks, `--bs` capped at 32 (@matrix)
+- Fixed `hf 15 rdbl`, `hf 15 wrbl` and `hf 15 rdmulti` - a page number outside 0-255 is refused instead of using its low byte (`wrbl -b 256` wrote page 0) (@matrix)
+- Fixed `hf 15 rdbl`, `hf 15 wrbl` and `hf 15 rdmulti` - a `-u` that is not 8 bytes is refused instead of falling back to the tag found by a scan (@matrix)
+- Fixed `hf 15 rdmulti` - `--cnt` must be 1-6, `--cnt -1` asked for 256 pages (@matrix)
+- Fixed `hf 15 wrbl` - the help of `-d` says 4 or 8 bytes, as accepted, instead of 4 (@matrix)
+- Fixed `hf iclass dump` - the emulator memory is kept, a dump no longer wipes what `hf iclass eload` loaded (@matrix)
+- Fixed `hf 14a raw --topaz` - the answer's CRC was checked as a CRC_A instead of the CRC_B Topaz uses, so a valid answer showed its CRC in red (@matrix)
+- Fixed `hf 15 writeafi` and `hf 15 writedsfid` - a UID given with `-u` was sent in the wrong byte order, so no tag answered (@matrix)
+- Fixed `hf 15 writeafi` - the help example used a `-*` option the command does not have (@matrix)
+- Fixed `hf 15 writedsfid` - without `-u`, or with a `-u` that is not 8 bytes, it sent an addressed request without a UID, now it scans for the tag and refuses such a `-u` (@matrix)
+- Fixed `hf 15 writeafi` and `hf 15 writedsfid` - an AFI or DSFID outside 0-255 is refused instead of writing its low byte (`--afi 300` wrote 0x2C) (@matrix)
+- Fixed `hf 15 wipe` - a failed write ends it with an error instead of `Done!`, only the end of the memory ends it quietly (@matrix)
+- Fixed `hf 15 restore` and `hf 15 wipe --bs` - a block of more than 8 bytes overflowed the write request, and `wipe --bs` is capped at 32 (@matrix)
+- Fixed `hf 15 wrbl`, `hf 15 restore` and `hf 15 wipe` with `--ua` - the check for a TI tag read the UID before it was set, and `restore --ua` sent addressed requests (@matrix)
+- Fixed `hf 15` reader commands - the emulator memory is kept instead of being reset to zeros (@matrix)
+- Fixed `hf 15 slixeasdisable` and `hf 15 slixprivacydisable` - the first message said "enable" and "disabling" instead of "disable" (@matrix)
+- Fixed `hf 15 slixprivacydisable` and `hf 15 slixprivacyenable` - a password shorter than 4 bytes is refused instead of being sent with zero or uninitialised bytes (@matrix)
+- Changed PM5 battery gauge - 0 % is now the 3300 mV low-battery shutdown point instead of 3200 mV, so the PM5 no longer powers off while a few percent are still shown (@iceman1001)
 - Fixed `hf search` - the OpenPGP AID probe sent 8 bytes for a 6-byte AID, reading past the string, so no OpenPGP card was found (@matrix)
 - Fixed `hf 15 raw -r` - the device reply was left unread, so every later command printed the answer of the one before (@matrix)
 - Fixed `hf 15 raw` - data too long for one packet is refused at once instead of timing out after 2 s (@matrix)

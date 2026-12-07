@@ -62,7 +62,7 @@ void Set_apdu_in_framing(bool v) {
 }
 
 static int CmdHelp(const char *Cmd);
-static int waitCmd(bool i_select, uint32_t timeout, bool verbose);
+static int waitCmd(bool i_select, uint32_t timeout, bool verbose, CrcType_t crc_type);
 
 
 // based on ISO/IEC JTC1/SC17 STANDING DOCUMENT 5 (Updated 20 September 2024) Register of IC manufacturers
@@ -255,6 +255,7 @@ static const hintAIDList_t hintAIDList[] = {
 static uint16_t gs_frame_len = 0;
 static uint8_t gs_frames_num = 0;
 static uint16_t atsFSC[] = {16, 24, 32, 40, 48, 64, 96, 128, 256};
+static int gs_info_types = MTNONE;  // info commands the last infoHF14A card hints at, MTCLASSIC / MTULTRALIGHT / MTDESFIRE
 
 int hf14a_getversion_data(iso14a_card_select_t *card, uint64_t select_status, version_hw_t *hw) {
 
@@ -1010,7 +1011,7 @@ static int CmdHF14AInfo(const char *Cmd) {
 
     CLIParserFree(ctx);
 
-    infoHF14A(verbose, do_nack_test, do_aid_search);
+    infoHF14A(verbose, do_nack_test, do_aid_search, true);
     return PM3_SUCCESS;
 }
 
@@ -1064,7 +1065,7 @@ static int CmdHF14ACUIDs(const char *Cmd) {
             PrintAndLogEx(SUCCESS, "%s", sprint_hex_inrow(card->uid, card->uidlen));
         }
     }
-    PrintAndLogEx(SUCCESS, "end: %" PRIu64 " seconds", (msclock() - t1) / 1000);
+    PrintAndLogEx(SUCCESS, "end: %s", sprint_duration(msclock() - t1));
     return PM3_SUCCESS;
 }
 
@@ -1943,13 +1944,12 @@ static int CmdHF14ACmdRaw(const char *Cmd) {
         }
     }
 
+    // the CRC of the frame format in use, for the command and for its answer
+    CrcType_t crc_type = (topazmode) ? CRC_14443_B : CRC_14443_A;
+
     if (crc && datalen > 0 && datalen < sizeof(data) - 2) {
         uint8_t first, second;
-        if (topazmode) {
-            compute_crc(CRC_14443_B, data, datalen, &first, &second);
-        } else {
-            compute_crc(CRC_14443_A, data, datalen, &first, &second);
-        }
+        compute_crc(crc_type, data, datalen, &first, &second);
         data[datalen++] = first;
         data[datalen++] = second;
     }
@@ -2021,14 +2021,14 @@ static int CmdHF14ACmdRaw(const char *Cmd) {
     if (reply) {
         int res = 0;
         if (active_select)
-            res = waitCmd(true, timeout, verbose);
+            res = waitCmd(true, timeout, verbose, crc_type);
         if (res == PM3_SUCCESS && datalen > 0)
-            waitCmd(false, timeout, verbose);
+            waitCmd(false, timeout, verbose, crc_type);
     }
     return PM3_SUCCESS;
 }
 
-static int waitCmd(bool i_select, uint32_t timeout, bool verbose) {
+static int waitCmd(bool i_select, uint32_t timeout, bool verbose, CrcType_t crc_type) {
     PacketResponseNG resp;
     uint16_t rlen = 0;
 
@@ -2059,7 +2059,7 @@ static int waitCmd(bool i_select, uint32_t timeout, bool verbose) {
         uint8_t *data = resp.data.asBytes;
 
         if (i_select == false && len >= 3) {
-            bool crc = check_crc(CRC_14443_A, data, len);
+            bool crc = check_crc(crc_type, data, len);
 
             char s[16];
             snprintf(s,
@@ -3073,7 +3073,14 @@ int hf14a_aid_search(bool verbose, bool *emv_found) {
     return found;
 }
 
-int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
+int hf14a_last_info_types(void) {
+    return gs_info_types;
+}
+
+// info_hints: false holds back the hf mf / mfu / mfdes info hints, see hf14a_last_info_types()
+int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search, bool info_hints) {
+
+    gs_info_types = MTNONE;
 
     uint8_t dbg_curr = DBG_NONE;
     if (getDeviceDebugLevel(&dbg_curr) != PM3_SUCCESS) {
@@ -3336,6 +3343,8 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
                         break;
                     }
                     case 0x20: {
+                        // SAK bit 3 clear, no MIFARE Classic
+                        isMifareClassic = false;
                         printTag("JCOP 31/41");
                         break;
                     }
@@ -3652,7 +3661,10 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
             PrintAndLogEx(HINT, "Hint: Use `" _YELLOW_("hf mfu *") "` magic commands");
         }
 
-        PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf mfu info") "`");
+        gs_info_types |= MTULTRALIGHT;
+        if (info_hints) {
+            PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf mfu info") "`");
+        }
     }
 
     if (isMifarePlus && (isMagic == MAGIC_FLAG_NONE)) {
@@ -3661,7 +3673,10 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
 
     bool mfdes_hint = (isMifareDESFire && (isMagic == MAGIC_FLAG_NONE) && isEMV == false);
     if (mfdes_hint) {
-        PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf mfdes info") "`");
+        gs_info_types |= MTDESFIRE;
+        if (info_hints) {
+            PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf mfdes info") "`");
+        }
     }
 
     // transit cards known by their ATS alone, no card exchange
@@ -3735,10 +3750,12 @@ int infoHF14A(bool verbose, bool do_nack_test, bool do_aid_search) {
         if ((isMagic & MAGIC_FLAG_GEN_2) == MAGIC_FLAG_GEN_2) {
             PrintAndLogEx(HINT, "Hint: Use `" _YELLOW_("hf mf") "` commands");
         } else {
-            PrintAndLogEx(HINT, "Hint: Try " _YELLOW_("`hf mf info`"));
+            gs_info_types |= MTCLASSIC;
+            if (info_hints) {
+                PrintAndLogEx(HINT, "Hint: Try " _YELLOW_("`hf mf info`"));
+            }
         }
     }
-
 
     PrintAndLogEx(NORMAL, "");
     DropField();
@@ -3758,15 +3775,32 @@ static bool hint_aid_match_select_response(const hintAIDList_t *entry, const uin
 }
 
 int infoHF14A4Applications(bool verbose) {
+    // unregistered proprietary AID, "F0 PM3DECOY"
+    static const uint8_t decoy_aid[] = { 0xF0, 0x50, 0x4D, 0x33, 0x44, 0x45, 0x43, 0x4F, 0x59 };
+
+    uint16_t sw = 0;
+    uint8_t result[1024] = {0};
+    size_t resultlen = 0;
+    int res = Iso7816Select(CC_CONTACTLESS, true, true, (uint8_t *)decoy_aid, sizeof(decoy_aid), result, sizeof(result), &resultlen, &sw);
+    if (res) {
+        DropField();
+        return 0;
+    }
+
+    // e.g. DESFire EV2 answers 9000 to any SELECT with Le
+    if (sw == ISO7816_OK) {
+        PrintAndLogEx(HINT, "Hint: Card answers to all AID.");
+        DropField();
+        return 0;
+    }
+
     bool cardFound[ARRAYLEN(hintAIDList)] = {0};
-    bool ActivateField = true;
     int found = 0;
     for (int i = 0; i < ARRAYLEN(hintAIDList); i++) {
-        uint16_t sw = 0;
-        uint8_t result[1024] = {0};
-        size_t resultlen = 0;
-        int res = Iso7816Select(CC_CONTACTLESS, ActivateField, true, (uint8_t *)hintAIDList[i].aid, hintAIDList[i].aid_length, result, sizeof(result), &resultlen, &sw);
-        ActivateField = false;
+        sw = 0;
+        memset(result, 0, sizeof(result));
+        resultlen = 0;
+        res = Iso7816Select(CC_CONTACTLESS, false, true, (uint8_t *)hintAIDList[i].aid, hintAIDList[i].aid_length, result, sizeof(result), &resultlen, &sw);
         if (res)
             break;
 
@@ -3796,12 +3830,22 @@ int infoHF14A4Applications(bool verbose) {
             PrintAndLogEx(INFO, "---------------------------------------------------");
         }
 
-        if (found >= ARRAYLEN(hintAIDList) - 1) {
-            PrintAndLogEx(HINT, "Hint: Card answers to all AID. It maybe the latest revision of plus/desfire/ultralight card.");
-        } else {
-            for (int i = 0; i < ARRAYLEN(hintAIDList); i++) {
-                if (cardFound[i] && strlen(hintAIDList[i].hint))
-                    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("%s") "` commands", hintAIDList[i].hint);
+        for (int i = 0; i < ARRAYLEN(hintAIDList); i++) {
+            if ((cardFound[i] == false) || (strlen(hintAIDList[i].hint) == 0)) {
+                continue;
+            }
+
+            // several AIDs share a hint
+            bool printed = false;
+            for (int j = 0; j < i; j++) {
+                if (cardFound[j] && (strcmp(hintAIDList[j].hint, hintAIDList[i].hint) == 0)) {
+                    printed = true;
+                    break;
+                }
+            }
+
+            if (printed == false) {
+                PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("%s") "` commands", hintAIDList[i].hint);
             }
         }
     }
@@ -4017,7 +4061,7 @@ retry_ins:
     } while (cla != cla_arg[0]);
 
 out:
-    PrintAndLogEx(SUCCESS, "Runtime: %" PRIu64 " seconds\n", (msclock() - t_start) / 1000);
+    PrintAndLogEx(SUCCESS, "Runtime: %s\n", sprint_duration(msclock() - t_start));
     DropField();
     return PM3_SUCCESS;
 }
@@ -4827,9 +4871,10 @@ int CmdHF14AAIDSim(const char *Cmd) {
     SendCommandNG(CMD_HF_ISO14443A_SIM_AID, (uint8_t *)&payload, sizeof(payload));
     PacketResponseNG resp = {0};
 
-    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " to abort simulation");
+    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " or " _GREEN_("<Enter>") " to abort simulation");
     bool keypress = kbd_enter_pressed();
     while (keypress == false) {
+        keypress = kbd_enter_pressed();
 
         if (WaitForResponseTimeout(CMD_HF_MIFARE_SIMULATE, &resp, 1500) == false) {
             continue;
@@ -4842,15 +4887,11 @@ int CmdHF14AAIDSim(const char *Cmd) {
         if ((flags & FLAG_NR_AR_ATTACK) != FLAG_NR_AR_ATTACK) {
             break;
         }
-
-        keypress = kbd_enter_pressed();
     }
 
     if (keypress) {
-        if ((flags & FLAG_NR_AR_ATTACK) == FLAG_NR_AR_ATTACK) {
-            // inform device to break the sim loop since client has exited
-            SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
-        }
+        // inform device to break the sim loop since client has exited
+        SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
     }
 
 

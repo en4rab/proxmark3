@@ -31,12 +31,14 @@
 #include "cliparser.h"
 #include "crc16.h"
 #include "cmdhf14a.h"
+#include "cmdhfst.h"            // get_st_chip_model
 #include "protocols.h"          // definitions of ISO14B/7816 protocol
 #include "iso7816/apduinfo.h"   // GetAPDUCodeDescription
 #include "nfc/ndef.h"           // NDEFRecordsDecodeAndPrint
 #include "aidsearch.h"
 #include "fileutils.h"          // saveFile
 #include "iclass_cmd.h"         // picopass defines
+#include "cmdhficlass.h"        // print_iclass_info
 #include "cmdhf.h"              // handle HF plot
 #include "atrs.h"               // atqbToEmulatedAtr
 #include "pla.h"                // ECP parsing
@@ -508,28 +510,6 @@ static int print_atqb_resp(uint8_t *data, uint8_t cid) {
     }
     PrintAndLogEx(NORMAL, "");
     return PM3_SUCCESS;
-}
-
-// get SRx chip model (from UID) // from ST Microelectronics
-static const char *get_st_chip_model(uint8_t id) {
-    switch (id) {
-        case 0x0:
-            return "SRIX4K (Special)";
-        case 0x2:
-            return "SR176";
-        case 0x3:
-            return "SRIX4K";
-        case 0x4:
-            return "SRIX512";
-        case 0x6:
-            return "SRI512";
-        case 0x7:
-            return "SRI4K";
-        case 0xC:
-            return "SRT512";
-        default :
-            return "";
-    }
 }
 
 /*
@@ -1144,9 +1124,20 @@ static int CmdHF14BSim(const char *Cmd) {
     }
 
     PrintAndLogEx(INFO, "Simulate with PUPI : " _GREEN_("%s"), sprint_hex_inrow(pupi, sizeof(pupi)));
-    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " to abort simulation");
+    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " or " _GREEN_("<Enter>") " to abort simulation");
     clearCommandBuffer();
     SendCommandNG(CMD_HF_ISO14443B_SIMULATE, pupi, sizeof(pupi));
+
+    // stay until the device ends the simulation, any other command would end it
+    PacketResponseNG resp;
+    res = WaitForSimulation(CMD_HF_ISO14443B_SIMULATE, &resp);
+    if (res != PM3_SUCCESS && res != PM3_EOPABORTED) {
+        PrintAndLogEx(FAILED, "Simulation failed ( %d )", res);
+        return res;
+    }
+
+    PrintAndLogEx(INFO, "Done!");
+    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf 14b list") "` to view captured tracelog");
     return PM3_SUCCESS;
 }
 
@@ -1166,12 +1157,12 @@ static int CmdHF14BSniff(const char *Cmd) {
     CLIExecWithReturn(ctx, Cmd, argtable, true);
     CLIParserFree(ctx);
 
-    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " to abort sniffing");
+    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " or " _GREEN_("<Enter>") " to abort sniffing");
 
     PacketResponseNG resp;
     clearCommandBuffer();
     SendCommandNG(CMD_HF_ISO14443B_SNIFF, NULL, 0);
-    WaitForResponse(CMD_HF_ISO14443B_SNIFF, &resp);
+    WaitForSimulation(CMD_HF_ISO14443B_SNIFF, &resp);
     PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf 14b list") "` to view captured tracelog");
     PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("trace save -h") "` to save tracelog for later analysing");
     return PM3_SUCCESS;
@@ -1477,17 +1468,43 @@ static bool HF14B_ST_Info(bool verbose, bool do_aid_search) {
     return true;
 }
 
-int select_card_14443b_prime(bool disconnect, iso14b_prime_card_select_t *card, bool verbose) {
+// dual tech Picopass, same header as hf iclass info
+static bool HF14B_picopass_info(bool verbose) {
 
     iso14b_raw_cmd_t packet = {
-        .flags = (ISO14B_CONNECT | ISO14B_SELECT_PRIME | ISO14B_CLEARTRACE),
+        .flags = (ISO14B_CONNECT | ISO14B_SELECT_PICOPASS | ISO14B_DISCONNECT),
         .timeout = 0,
         .rawlen = 0,
     };
 
-    if (disconnect) {
-        packet.flags |= ISO14B_DISCONNECT;
+    clearCommandBuffer();
+    PacketResponseNG resp;
+    SendCommandNG(CMD_HF_ISO14443B_COMMAND, (uint8_t *)&packet, sizeof(iso14b_raw_cmd_t));
+    if (WaitForResponseTimeout(CMD_HF_ISO14443B_COMMAND, &resp, TIMEOUT) == false) {
+        if (verbose) {
+            PrintAndLogEx(WARNING, "timeout while waiting for reply");
+        }
+        return false;
     }
+
+    if (resp.status != PM3_SUCCESS) {
+        return false;
+    }
+
+    picopass_hdr_t hdr;
+    memcpy(&hdr, resp.data.asBytes, sizeof(picopass_hdr_t));
+    print_iclass_info(&hdr, FLAG_ICLASS_CSN | FLAG_ICLASS_CONF | FLAG_ICLASS_CC | FLAG_ICLASS_AIA);
+    PrintAndLogEx(NORMAL, "");
+    return true;
+}
+
+static int select_card_14443b_prime_ex(uint32_t field, iso14b_prime_card_select_t *card, bool verbose) {
+
+    iso14b_raw_cmd_t packet = {
+        .flags = (field | ISO14B_SELECT_PRIME | ISO14B_CLEARTRACE),
+        .timeout = 0,
+        .rawlen = 0,
+    };
 
     clearCommandBuffer();
     PacketResponseNG resp;
@@ -1519,7 +1536,7 @@ int select_card_14443b_prime(bool disconnect, iso14b_prime_card_select_t *card, 
 
             prime_vt_addr = selected.vt_addr;
             prime_frame_seq = ISO14443B_PRIME_SEQUENCE_START;
-            SetISODEPState(disconnect ? ISODEP_INACTIVE : ISODEP_NFCB_PRIME);
+            SetISODEPState((field & ISO14B_DISCONNECT) ? ISODEP_INACTIVE : ISODEP_NFCB_PRIME);
             if (card) {
                 *card = selected;
             }
@@ -1540,6 +1557,10 @@ int select_card_14443b_prime(bool disconnect, iso14b_prime_card_select_t *card, 
     }
 
     return resp.status;
+}
+
+int select_card_14443b_prime(bool disconnect, iso14b_prime_card_select_t *card, bool verbose) {
+    return select_card_14443b_prime_ex(ISO14B_CONNECT | (disconnect ? ISO14B_DISCONNECT : 0), card, verbose);
 }
 
 // menu command to get and print all info known about any known 14b tag
@@ -1696,10 +1717,10 @@ static int write_sr_block(uint8_t blockno, uint8_t datalen, uint8_t *data) {
     return PM3_SUCCESS;
 }
 
-static bool HF14B_st_reader(bool verbose) {
+static bool HF14B_st_reader(bool verbose, uint32_t field) {
 
     iso14b_raw_cmd_t packet = {
-        .flags = (ISO14B_CONNECT | ISO14B_SELECT_SR | ISO14B_DISCONNECT),
+        .flags = (field | ISO14B_SELECT_SR),
         .timeout = 0,
         .rawlen = 0,
     };
@@ -1743,9 +1764,9 @@ static bool HF14B_st_reader(bool verbose) {
     return false;
 }
 
-static bool HF14B_std_reader(bool verbose) {
+static bool HF14B_std_reader(bool verbose, uint32_t field) {
     iso14b_raw_cmd_t packet = {
-        .flags = (ISO14B_CONNECT | ISO14B_SELECT_STD | ISO14B_DISCONNECT),
+        .flags = (field | ISO14B_SELECT_STD),
         .timeout = 0,
         .rawlen = 0,
     };
@@ -1793,10 +1814,10 @@ static bool HF14B_std_reader(bool verbose) {
     return false;
 }
 
-static bool HF14B_ask_ct_reader(bool verbose) {
+static bool HF14B_ask_ct_reader(bool verbose, uint32_t field) {
 
     iso14b_raw_cmd_t packet = {
-        .flags = (ISO14B_CONNECT | ISO14B_SELECT_CTS | ISO14B_DISCONNECT),
+        .flags = (field | ISO14B_SELECT_CTS),
         .timeout = 0,
         .rawlen = 0,
     };
@@ -1832,10 +1853,10 @@ static bool HF14B_ask_ct_reader(bool verbose) {
     return false;
 }
 
-static bool HF14B_picopass_reader(bool verbose) {
+static bool HF14B_picopass_reader(bool verbose, uint32_t field) {
 
     iso14b_raw_cmd_t packet = {
-        .flags = (ISO14B_CONNECT | ISO14B_SELECT_PICOPASS | ISO14B_DISCONNECT),
+        .flags = (field | ISO14B_SELECT_PICOPASS),
         .timeout = 0,
         .rawlen = 0,
     };
@@ -1879,10 +1900,10 @@ static bool HF14B_picopass_reader(bool verbose) {
     return false;
 }
 
-static bool HF14B_prime_reader(bool verbose) {
+static bool HF14B_prime_reader(bool verbose, uint32_t field) {
 
     iso14b_prime_card_select_t card = {0};
-    if (select_card_14443b_prime(true, &card, verbose) != PM3_SUCCESS) {
+    if (select_card_14443b_prime_ex(field, &card, verbose) != PM3_SUCCESS) {
         return false;
     }
     print_prime_general_info(&card);
@@ -1891,14 +1912,14 @@ static bool HF14B_prime_reader(bool verbose) {
 }
 
 // test for other 14b type tags (mimic another reader - don't have tags to identify)
-static bool HF14B_other_reader(bool verbose) {
+static bool HF14B_other_reader(bool verbose, uint32_t field) {
 
     iso14b_raw_cmd_t *packet = (iso14b_raw_cmd_t *)calloc(1, sizeof(iso14b_raw_cmd_t) + 4);
     if (packet == NULL) {
         PrintAndLogEx(WARNING, "Failed to allocate memory");
         return false;
     }
-    packet->flags = (ISO14B_CONNECT | ISO14B_SELECT_STD | ISO14B_RAW | ISO14B_APPEND_CRC);
+    packet->flags = (field | ISO14B_SELECT_STD | ISO14B_RAW | ISO14B_APPEND_CRC);
     packet->timeout = 0;
     packet->rawlen = 4;
     memcpy(packet->raw, "\x00\x0b\x3f\x80", 4);
@@ -1912,7 +1933,6 @@ static bool HF14B_other_reader(bool verbose) {
     if (wait_14b_response(false, NULL, NULL)) {
         PrintAndLogEx(SUCCESS, "\n14443-3b tag found:");
         PrintAndLogEx(SUCCESS, "unknown tag type answered to a " _YELLOW_("0x000b3f80") " command");
-        switch_off_field_14b();
         free(packet);
         return true;
     }
@@ -1925,7 +1945,6 @@ static bool HF14B_other_reader(bool verbose) {
     if (wait_14b_response(false, NULL, NULL)) {
         PrintAndLogEx(SUCCESS, "\n14443-3b tag found:");
         PrintAndLogEx(SUCCESS, "Unknown tag type answered to a " _YELLOW_("0x0A") " command");
-        switch_off_field_14b();
         free(packet);
         return true;
     }
@@ -1937,11 +1956,9 @@ static bool HF14B_other_reader(bool verbose) {
     if (wait_14b_response(false, NULL, NULL)) {
         PrintAndLogEx(SUCCESS, "\n14443-3b tag found:");
         PrintAndLogEx(SUCCESS, "Unknown tag type answered to a " _YELLOW_("0x0C") " command");
-        switch_off_field_14b();
         return true;
     }
 
-    switch_off_field_14b();
     return false;
 }
 
@@ -2474,6 +2491,7 @@ static int CmdHF14BDump(const char *Cmd) {
         uint8_t data[cardsize];
         memset(data, 0, sizeof(data));
         uint16_t blocknum = 0;
+        bool success = false;
 
         for (int retry = 0; retry < 3; retry++) {
 
@@ -2503,6 +2521,7 @@ static int CmdHF14BDump(const char *Cmd) {
                 if (blocknum == 0xFF) {
                     // we reserved space for this block after 0x0F and 0x7F,  ie 0x10, 0x80
                     memcpy(data + ((lastblock + 1) * ST25TB_SR_BLOCK_SIZE), recv, ST25TB_SR_BLOCK_SIZE);
+                    success = true;
                     break;
                 }
                 memcpy(data + (blocknum * ST25TB_SR_BLOCK_SIZE), recv, ST25TB_SR_BLOCK_SIZE);
@@ -2524,7 +2543,7 @@ static int CmdHF14BDump(const char *Cmd) {
         PrintAndLogEx(NORMAL, "");
         switch_off_field_14b();
 
-        if (blocknum != 0xFF) {
+        if (success == false) {
             PrintAndLogEx(FAILED, "dump failed");
             return PM3_ESOFT;
         }
@@ -2546,6 +2565,7 @@ static int CmdHF14BDump(const char *Cmd) {
 
         size_t datalen = (lastblock + 2) * ST25TB_SR_BLOCK_SIZE;
         pm3_save_dump(filename, data, datalen, jsf14b_v2);
+        return PM3_SUCCESS;
     }
 
     return PM3_ESOFT;
@@ -3686,12 +3706,16 @@ int infoHF14B(bool verbose, bool do_aid_search) {
     if (HF14B_ST_Info(verbose, do_aid_search))
         return PM3_SUCCESS;
 
+    // try Picopass 14b
+    if (HF14B_picopass_info(verbose))
+        return PM3_SUCCESS;
+
     // try ASK CT 14b
-    if (HF14B_ask_ct_reader(verbose))
+    if (HF14B_ask_ct_reader(verbose, ISO14B_CONNECT | ISO14B_DISCONNECT))
         return PM3_SUCCESS;
 
     // try Type B' / Innovatron APGEN
-    if (HF14B_prime_reader(verbose))
+    if (HF14B_prime_reader(verbose, ISO14B_CONNECT | ISO14B_DISCONNECT))
         return PM3_SUCCESS;
 
     // try unknown 14b read commands (to be identified later)
@@ -3709,37 +3733,40 @@ int readHF14B(bool loop, bool verbose, bool read_plot) {
     do {
         found = false;
 
+        // all probes share one field: the first connects, it is dropped below
         // try std 14b (atqb)
-        found |= HF14B_std_reader(verbose);
+        found |= HF14B_std_reader(verbose, ISO14B_CONNECT);
         if (found)
             goto plot;
 
         // try ST Microelectronics 14b
-        found |= HF14B_st_reader(verbose);
+        found |= HF14B_st_reader(verbose, 0);
         if (found)
             goto plot;
 
         // Picopass
-        found |= HF14B_picopass_reader(verbose);
+        found |= HF14B_picopass_reader(verbose, 0);
         if (found)
             goto plot;
 
         // try ASK CT 14b
-        found |= HF14B_ask_ct_reader(verbose);
+        found |= HF14B_ask_ct_reader(verbose, 0);
         if (found)
             goto plot;
 
         // try Type B' / Innovatron APGEN
-        found |= HF14B_prime_reader(verbose);
+        found |= HF14B_prime_reader(verbose, 0);
         if (found)
             goto plot;
 
         // try unknown 14b read commands (to be identified later)
         // could be read of calypso, CEPAS, moneo, or pico pass.
-        found |= HF14B_other_reader(verbose);
+        found |= HF14B_other_reader(verbose, 0);
         if (found)
             goto plot;
 plot:
+        switch_off_field_14b();
+
         if (read_plot) {
             res = handle_hf_plot(verbose);
             if (res != PM3_SUCCESS) {

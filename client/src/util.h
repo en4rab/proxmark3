@@ -99,6 +99,9 @@ char *sprint_ascii_ex(const uint8_t *data, const size_t len, const size_t min_st
 
 char *sprint_breakdown_bin(color_t color, const char *bs, int width, int padn, int bits, const char *msg);
 
+// milliseconds as "4.2s", "16m 16s" or "1h 02m 05s", static buffer
+char *sprint_duration(uint64_t ms);
+
 void print_buffer_with_offset(const uint8_t *data, const size_t len, int offset, bool print_header);
 void print_buffer(const uint8_t *data, const size_t len, int level);
 void print_blocks(uint32_t *data, size_t len);
@@ -237,5 +240,6 @@ int str_copy_without_whitespace(const char *src, char *dst, size_t dst_size, siz
  * without an RGB LED. Sends CMD_PM5_RGB_SET and waits briefly for the ack.
  */
 void set_rgb(uint8_t r, uint8_t g, uint8_t b);
+void tune_rgb_update(uint32_t volt, uint32_t v_max);
 
 #endif

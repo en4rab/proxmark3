@@ -674,12 +674,34 @@ static int try_default_3des_keys(bool override, uint8_t **correct_key, bool use_
     PrintAndLogEx(INFO, "");
     PrintAndLogEx(SUCCESS, "--- " _CYAN_("Known UL-C 3DES keys"));
 
-    for (uint8_t i = 0; i < ARRAYLEN(default_3des_keys); ++i) {
-        uint8_t *key = default_3des_keys[i];
-        if (ul3pass_authentication(key, MIFAREULC_KEY_INDEX, true, 0, NULL, NULL, false, true, true, use_fastread0, false, NULL, false, 0, NULL) == PM3_SUCCESS) {
-            *correct_key = key;
-            res = PM3_SUCCESS;
-            break;
+    // all keys in one device command, one field setup
+    mful_3passchk_t payload = {
+        .key_index = MIFAREULC_KEY_INDEX,
+        .firstchunk = 1,
+        .lastchunk = 1,
+        .segment = 4,
+        .check_answer = 1,
+        .use_fastread0 = use_fastread0,
+        .nkeys = ARRAYLEN(default_3des_keys),
+    };
+    memcpy(payload.data, default_3des_keys, sizeof(default_3des_keys));
+
+    clearCommandBuffer();
+    SendCommandNG(CMD_HF_MIFAREU3P_CHKKEY, (uint8_t *)&payload, MIFAREU3P_CHKKEY_HEADER + sizeof(default_3des_keys));
+
+    // reply is auths, ticks, found key
+    PacketResponseNG resp;
+    if (WaitForResponseTimeout(CMD_HF_MIFAREU3P_CHKKEY, &resp, 2500) &&
+            resp.status == PM3_SUCCESS &&
+            resp.length >= (sizeof(uint32_t) * 2) + MIFAREU3P_KEY_SIZE) {
+
+        const uint8_t *found = resp.data.asBytes + (sizeof(uint32_t) * 2);
+        for (uint8_t i = 0; i < ARRAYLEN(default_3des_keys); ++i) {
+            if (memcmp(default_3des_keys[i], found, MIFAREU3P_KEY_SIZE) == 0) {
+                *correct_key = default_3des_keys[i];
+                res = PM3_SUCCESS;
+                break;
+            }
         }
     }
 
@@ -1140,15 +1162,15 @@ int ul_print_type(uint64_t tagtype, uint8_t spaces) {
     else if (tagtype & MFU_TT_NTAG_I2C_2K_PLUS)
         snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("NTAG I2C plus 1912bytes (NT3H2211FHK)"), spaces, "");
     else if (tagtype & MFU_TT_MY_D)
-        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d\x99 (SLE 66RxxS)"), spaces, "");
+        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d (SLE 66RxxS)"), spaces, "");
     else if (tagtype & MFU_TT_MY_D_NFC)
-        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d\x99 NFC (SLE 66RxxP)"), spaces, "");
+        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d NFC (SLE 66RxxP)"), spaces, "");
     else if (tagtype & MFU_TT_MY_D_MOVE)
-        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d\x99 move (SLE 66R01P)"), spaces, "");
+        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d move (SLE 66R01P)"), spaces, "");
     else if (tagtype & MFU_TT_MY_D_MOVE_NFC)
-        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d\x99 move NFC (SLE 66R01P)"), spaces, "");
+        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d move NFC (SLE 66R01P)"), spaces, "");
     else if (tagtype & MFU_TT_MY_D_MOVE_LEAN)
-        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d\x99 move lean (SLE 66R01L)"), spaces, "");
+        snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("INFINEON my-d move lean (SLE 66R01L)"), spaces, "");
     else if (tagtype & MFU_TT_FUDAN_UL)
         snprintf(typestr, sizeof(typestr), "%*sTYPE: " _YELLOW_("FUDAN Ultralight Compatible (or other compatible)"), spaces, "");
     else if (tagtype & MFU_TT_ST25TN512)
@@ -2116,20 +2138,24 @@ static mfulc_prng_t mfulc_prng_test(uint32_t samples, uint32_t *got_out, uint32_
     uint8_t rndb[64][8];
     uint32_t got = 0;
 
-    for (uint32_t i = 0; i < samples; i++) {
-        iso14a_card_select_t card;
-        if (ul_select(&card) == false) {
-            continue;
+    // the device keeps the 8-byte ek(RndB) of each 1A 00 answer, field reset before each.
+    // A batch stops at its first failed attempt, which still counts as one.
+    uint8_t dummy_key[16] = {0};
+    uint32_t attempts = 0;
+    while (attempts < samples) {
+        uint32_t want = samples - attempts;
+        uint32_t n = 0;
+        int res = ul3pass_authentication(dummy_key, MIFAREULC_KEY_INDEX, true, want - 1, &n, NULL, false, false, false, false, true, rndb[got], true, 0, NULL);
+        if (res == PM3_ETIMEOUT) {
+            break;
         }
-        uint8_t nonce[11] = {0x00};
-        int rl = ulc_requestAuthentication(nonce, sizeof(nonce));
-        DropField();
-        // response is AF || ek(RndB)[8] || CRC[2]; compare the 8-byte ek(RndB)
-        if (rl < 9 || nonce[0] != 0xAF) {
-            continue;
+
+        n = MIN(n, want);
+        got += n;
+        attempts += n;
+        if (n < want) {
+            attempts++;
         }
-        memcpy(rndb[got], &nonce[1], 8);
-        got++;
     }
 
     *got_out = got;
@@ -6534,33 +6560,33 @@ static int CmdHF14AMfUPwdGen(const char *Cmd) {
         }
     }
 
-    PrintAndLogEx(INFO, "-----------------------------------");
+    PrintAndLogEx(INFO, "-------------------------------------");
     PrintAndLogEx(INFO, " UID 4b... " _YELLOW_("%s"), sprint_hex(uid, 4));
     PrintAndLogEx(INFO, " UID 7b... " _YELLOW_("%s"), sprint_hex(uid, 7));
-    PrintAndLogEx(INFO, "-----------------------------------");
-    PrintAndLogEx(INFO, " algo               pwd       pack");
-    PrintAndLogEx(INFO, "-----------------------------+-----");
-    PrintAndLogEx(INFO, " Transport EV1..... %08X | %04X", ul_ev1_pwdgenA(uid), ul_ev1_packgenA(uid));
-    PrintAndLogEx(INFO, " Amiibo............ %08X | %04X", ul_ev1_pwdgenB(uid), ul_ev1_packgenB(uid));
-    PrintAndLogEx(INFO, " Lego Dimension.... %08X | %04X", ul_ev1_pwdgenC(uid), ul_ev1_packgenC(uid));
-    PrintAndLogEx(INFO, " XYZ 3D printer.... %08X | %04X", ul_ev1_pwdgenD(uid), ul_ev1_packgenD(uid));
-    PrintAndLogEx(INFO, " Xiaomi purifier... %08X | %04X", ul_ev1_pwdgenE(uid), ul_ev1_packgenE(uid));
-    PrintAndLogEx(INFO, " NTAG tools........ %08X | %04X", ul_ev1_pwdgenF(uid), ul_ev1_packgen_def(uid));
+    PrintAndLogEx(INFO, "-------------------------------------");
+    PrintAndLogEx(INFO, " algo                 pwd        pack");
+    PrintAndLogEx(INFO, "-------------------------------+-----");
+    PrintAndLogEx(INFO, " Transport EV1....... %08X | %04X", ul_ev1_pwdgenA(uid), ul_ev1_packgenA(uid));
+    PrintAndLogEx(INFO, " Amiibo.............. %08X | %04X", ul_ev1_pwdgenB(uid), ul_ev1_packgenB(uid));
+    PrintAndLogEx(INFO, " Lego Dimension...... %08X | %04X", ul_ev1_pwdgenC(uid), ul_ev1_packgenC(uid));
+    PrintAndLogEx(INFO, " XYZ 3D printer...... %08X | %04X", ul_ev1_pwdgenD(uid), ul_ev1_packgenD(uid));
+    PrintAndLogEx(INFO, " Xiaomi purifier..... %08X | %04X", ul_ev1_pwdgenE(uid), ul_ev1_packgenE(uid));
+    PrintAndLogEx(INFO, " NTAG tools.......... %08X | %04X", ul_ev1_pwdgenF(uid), ul_ev1_packgen_def(uid));
     if (philips_mfg[0] != 0) {
-        PrintAndLogEx(INFO, " Philips Toothbrush | %08X | %04X", ul_ev1_pwdgenG(uid, philips_mfg), ul_ev1_packgenG(uid, philips_mfg));
+        PrintAndLogEx(INFO, " Philips Toothbrush.. %08X | %04X", ul_ev1_pwdgenG(uid, philips_mfg), ul_ev1_packgenG(uid, philips_mfg));
     }
-    PrintAndLogEx(INFO, "-----------------------------+-----");
+    PrintAndLogEx(INFO, "-------------------------------+-----");
     PrintAndLogEx(INFO, _CYAN_("Vingcard"));
     uint64_t key = 0;
     mfc_algo_saflok_one(uid, 0, 0, &key);
-    PrintAndLogEx(INFO, " Saflok algo        | %012" PRIX64, key);
+    PrintAndLogEx(INFO, " Saflok algo......... %012" PRIX64, key);
     PrintAndLogEx(INFO, " SALTO algo");
     PrintAndLogEx(INFO, " Dorma Kaba algo");
     PrintAndLogEx(INFO, " STiD algo");
     PrintAndLogEx(INFO, "-------------------------------------");
     key = 0;
     mfc_algo_bambu_one(uid, 0, MF_KEY_A, &key);
-    PrintAndLogEx(INFO, " Bambu........ %012" PRIX64, key);
+    PrintAndLogEx(INFO, " Bambu............... %012" PRIX64, key);
     return PM3_SUCCESS;
 }
 
@@ -8132,8 +8158,7 @@ int CmdHF14MfuNDEFWrite(const char *Cmd) {
         if (res != PM3_SUCCESS) {
             PrintAndLogEx(NORMAL, "");
 
-            // a protected tag simply stops answering, so the write times out
-            // rather than coming back with an explicit error
+            // a timeout means no answer from the device
             if (res == PM3_ETIMEOUT) {
                 PrintAndLogEx(FAILED, "Write block %u ( " _RED_("timeout") " )", blockno);
             } else {
@@ -8456,8 +8481,7 @@ int CmdHF14MfuNDEFFormat(const char *Cmd) {
         if (res != PM3_SUCCESS) {
             PrintAndLogEx(NORMAL, "");
 
-            // a protected tag simply stops answering, so the write times out
-            // rather than coming back with an explicit error
+            // a timeout means no answer from the device
             if (res == PM3_ETIMEOUT) {
                 PrintAndLogEx(FAILED, "Write block %u ( " _RED_("timeout") " )", blockno);
             } else {

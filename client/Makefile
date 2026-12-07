@@ -747,6 +747,9 @@ SRCS =  mifare/aiddesfire.c \
         atrs.c \
         cmdanalyse.c \
         cmdbwm.c \
+        cmdpm5.c \
+        cmdhwcep.c \
+        cmdhwceplogic.c \
         cmdcrc.c \
         cmddata.c \
         cmdflashmem.c \
@@ -824,6 +827,7 @@ SRCS =  mifare/aiddesfire.c \
         cmdlfnoralsy.c \
         cmdlfpac.c \
         cmdlfparadox.c \
+        cmdlfpaxton.c \
         cmdlfpcf7931.c \
         cmdlfpresco.c \
         cmdlfpyramid.c \
@@ -982,7 +986,8 @@ SRCS =  mifare/aiddesfire.c \
         wiegand_formatutils.c
 
 # common
-SRCS += bucketsort.c \
+SRCS += bitstream.c \
+        bucketsort.c \
         bruteforce.c \
         cardhelper.c \
         crapto1/crapto1.c \
@@ -993,9 +998,12 @@ SRCS += bucketsort.c \
         crc64.c \
         commonutil.c \
         hitag2/hitag2_crypto.c \
+        iclass_legrec.c \
         iso15693tools.c \
         legic_prng.c \
         lfdemod.c \
+        lfnedap.c \
+        rtttl.c \
         util_posix.c
 
 ifeq ($(GD_FOUND),1)

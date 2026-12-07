@@ -297,6 +297,10 @@ typedef struct {
 //   11: capabilities_t gained em_size / em_allocated
 //   12: capabilities_t gained compiled_with_bwm
 //   13: capabilities_t gained compiled_with_cep
+// PLATFORM_EXTRAS=CEPLOGIC deliberately does NOT get its own bit here: this
+// struct is shared by every PM5 build regardless of PLATFORM_EXTRAS, and
+// third parties (e.g. the Flipper FAP) pin an exact CAPABILITIES_VERSION -
+// bumping it for an opt-in extra breaks every build that doesn't use that
 #define CAPABILITIES_VERSION 13
 // what a pre-v9 device would have used, it could not tell us
 #define CAPABILITIES_LEGACY_CMD_DATA_SIZE 512
@@ -329,6 +333,37 @@ typedef struct {
     uint8_t bitlen;
     uint32_t time;
 } PACKED t55xx_test_block_t;
+
+// For CMD_LF_NEDAP_AUTH. Identity acquisition followed by XS authentication.
+typedef struct {
+    uint8_t key[16];
+    uint8_t input[8];
+    uint16_t tx_delay; // Carrier cycles after the decoded bit-64/128 boundary.
+    uint8_t flags;
+    uint8_t ctrl; // Logical control nibble; RF prefix is ctrl << 2.
+} PACKED lf_nedap_auth_t;
+
+#define NEDAP_AUTH_CARD_KEYS 0x01
+#define NEDAP_AUTH_CHALLENGE 0x02
+#define NEDAP_AUTH_FIRST_ID 0x04
+#define NEDAP_AUTH_KEYLESS 0x08 // Direct challenge, no DES calculation or verification.
+#define NEDAP_AUTH_MAX_CTRL 15
+#define NEDAP_AUTH_DEFAULT_DELAY 3780 // Carrier cycles from the selected ID boundary.
+#define NEDAP_AUTH_MAX_DELAY 32768 // Maximum delay: four complete 128-bit identities.
+
+#define NEDAP_AUTH_PREPARED 0x01
+#define NEDAP_AUTH_TRANSMITTED 0x02
+#define NEDAP_AUTH_RECEIVED 0x04
+
+typedef struct {
+    uint8_t id[16];
+    uint8_t chall[8];
+    uint8_t resp[8];
+    uint16_t samples;
+    uint16_t frame_start;
+    uint8_t id_len;
+    uint8_t flags;
+} PACKED lf_nedap_auth_response_t;
 
 // For CMD_LF_HID_SIMULATE (FSK)
 typedef struct {
@@ -459,6 +494,12 @@ typedef struct {
     uint8_t keytype;
     uint8_t key[6];
 } PACKED mfc_eload_t;
+
+// CMD_HF_MIFARE_EML_LOAD reply, one bit per block, block n is byte n / 8 bit n % 8
+typedef struct {
+    uint8_t loaded[32];     // read into emulator memory
+    uint8_t denied[32];     // access bits let no usable key read it
+} PACKED mfc_eload_resp_t;
 
 // CMD_HF_EPA_REPLAY payload.
 // apdu_num 0 runs the replay, otherwise it is a 1-based APDU index being uploaded.
@@ -622,6 +663,7 @@ typedef struct {
     uint8_t use_flashmemory;
     uint8_t key_count;
     uint16_t singlesector_params;
+    uint8_t skip_sectors[5];    // bit per sector, not checked, counted as found, reported as not found
     uint8_t keys[];             // key_count * MIFARE_KEY_SIZE
 } PACKED mf_chkkeys_fast_t;
 
@@ -765,6 +807,12 @@ typedef struct {
     bool off;
 } PACKED tearoff_params_t;
 
+// CMD_HF_TOPAZ_SIMULATE. The tag memory is in emulator memory, block 0 first
+typedef struct {
+    uint8_t hr[2];      // header ROM, HR0 HR1
+    uint16_t size;      // 120 for a Topaz 96 (static memory), 512 for a Topaz 512 (dynamic memory)
+} PACKED topaz_sim_t;
+
 // when writing to SPIFFS
 typedef struct {
     bool append : 1;
@@ -843,6 +891,7 @@ typedef struct {
 #define CMD_CHIP_INFO 0x0006
 #define CMD_BL_VERSION 0x0007
 #define CMD_CHIP_TYPE 0x0008
+#define CMD_FLASH_CRC 0x0009
 #define CMD_NACK 0x00fe
 #define CMD_ACK 0x00ff
 
@@ -1063,6 +1112,69 @@ typedef struct {
     // not yet merged): a cep_attached byte distinguishing "physically
     // present, handshake not yet complete" from "active".
 } PACKED cep_status_t;
+// PM5 USB host CDC (ICSD): send an arbitrary command line to the attached
+// ICS/ICSD device and return its response. req: NUL-terminated command string.
+// resp: device response bytes.
+#define CMD_PM5_ICSD_RAW 0x0187
+// PM5 USB host CDC (ICSD): send "RD\r\n" and return the card frame data.
+#define CMD_PM5_ICSD_RD 0x0188
+// PM5 USB host CDC (ICSD): force CEP lines into USB host CDC mode.
+#define CMD_PM5_ICSD_INIT 0x0189
+// PM5 USB host CDC (ICSD): return host CDC debug/telemetry state.
+// resp: 7 bytes [initialized, connected, global_state, enum_state, req_state, conn_sts, port_enable].
+#define CMD_PM5_ICSD_STATUS 0x018A
+
+// PM5 RTTTL: request = 1..2047 text bytes plus a final NUL, RAM only.
+// Reply after blocking playback: one byte rtttl_status_t, PM3_SUCCESS on success,
+// PM3_EOPABORTED when the button or CMD_BREAK_LOOP stopped it, or PM3_EINVARG on
+// invalid input/playback error. No early success ACK.
+#define CMD_PM5_RTTTL 0x0186
+
+// PM5 CEP bus logic logger: timestamps every SPI1 MOSI/MISO byte and USART1
+// handshake byte pm5_cep.c already moves, for devs building a CEP peripheral
+// board to see what actually went over the wire. Byte/timestamp resolution
+// (DWT->CYCCNT, converted to a 1.5 MHz unit - see pm5_cep_logic.c), not
+// electrical edge capture.
+// req: cep_logic_ctrl_t. resp: cep_logic_status_t.
+#define CMD_CEP_LOGIC_CTRL 0x018B
+#define CEP_LOGIC_ACTION_START  0x00
+#define CEP_LOGIC_ACTION_STOP   0x01
+#define CEP_LOGIC_ACTION_CLEAR  0x02
+#define CEP_LOGIC_ACTION_STATUS 0x03
+typedef struct {
+    uint8_t action; // CEP_LOGIC_ACTION_*
+    uint8_t skip_idle; // START only: 1 = don't record MOSI 0xFF/0x00 idle-poll filler
+} PACKED cep_logic_ctrl_t;
+typedef struct {
+    uint8_t  running;
+    uint8_t  overflowed; // ring wrapped since the last START/CLEAR, oldest entries lost
+    uint32_t count;      // total entries recorded since the last START/CLEAR
+} PACKED cep_logic_status_t;
+
+#define CEP_LOGIC_CHAN_MOSI 0 // external master -> PM5 (SPI1 RX)
+#define CEP_LOGIC_CHAN_MISO 1 // PM5 -> external master (SPI1 TX)
+#define CEP_LOGIC_CHAN_UART 2 // USART1 handshake RX byte
+#define CEP_LOGIC_RING_SIZE 4096 // entries, must stay a power of two
+typedef struct {
+    uint32_t t_ticks; // monotonic, 1.5 MHz unit (see pm5_cep_logic.c)
+    uint8_t  chan;    // CEP_LOGIC_CHAN_*
+    uint8_t  data;
+} PACKED cep_logic_entry_t;
+
+// req: cep_logic_fetch_req_t. resp: cep_logic_fetch_resp_t, truncated to
+// offsetof(entries) + returned * sizeof(cep_logic_entry_t).
+#define CMD_CEP_LOGIC_FETCH 0x018C
+typedef struct {
+    uint32_t offset; // first entry index wanted (monotonic, not a ring position)
+} PACKED cep_logic_fetch_req_t;
+#define CEP_LOGIC_FETCH_MAX 500 // entries per reply, fits PM3_CMD_DATA_SIZE on PM5
+typedef struct {
+    uint32_t count;        // total entries recorded so far
+    uint32_t oldest_valid; // smallest entry index still in the ring
+    uint16_t returned;     // entries in this reply; 0 if offset not in [oldest_valid, count)
+    cep_logic_entry_t entries[CEP_LOGIC_FETCH_MAX];
+} PACKED cep_logic_fetch_resp_t;
+
 #define BWM_OTA_ACTION_BEGIN 0x00
 #define BWM_OTA_ACTION_WRITE 0x01
 #define BWM_OTA_ACTION_END   0x02
@@ -1126,6 +1238,7 @@ typedef struct {
 #define CMD_LF_ASK_SIMULATE 0x021F
 #define CMD_LF_PSK_SIMULATE 0x0220
 #define CMD_LF_NRZ_SIMULATE 0x0232
+#define CMD_LF_NEDAP_AUTH 0x0234
 #define CMD_LF_AWID_WATCH 0x0221
 #define CMD_LF_VIKING_CLONE 0x0222
 #define CMD_LF_T55XX_WAKEUP 0x0224
@@ -1227,6 +1340,7 @@ typedef struct {
 
 #define CMD_HF_ISO14443A_READER 0x0385
 #define CMD_HF_ISO14443A_EMV_SIMULATE 0x0386
+#define CMD_HF_ISO14443A_SIM_APDU 0x038D
 
 #define CMD_HF_LEGIC_SIMULATE 0x0387
 #define CMD_HF_LEGIC_READER 0x0388
@@ -1261,7 +1375,6 @@ typedef struct {
 #define CMD_HF_FELICA_COMMAND 0x03A2
 // temp
 #define CMD_HF_FELICALITE_DUMP 0x03AA
-#define CMD_HF_FELICALITE_SIMULATE 0x03AB
 
 // For 14a config
 #define CMD_HF_ISO14443A_PRINT_CONFIG 0x03B0
@@ -1275,6 +1388,9 @@ typedef struct {
 #define CMD_HF_ISO14443B_GET_CONFIG 0x03D1
 #define CMD_HF_ISO14443B_SET_CONFIG 0x03D2
 #define CMD_HF_ISO14443B_ST25TB_TEAROFF 0x03D3
+#define CMD_HF_ISO14443B_SIM_APDU 0x03D4
+// hf 14b sim: a leading part of an APDU answer, CMD_HF_ISO14443B_SIM_APDU carries the last
+#define CMD_HF_ISO14443B_SIM_APDU_PART 0x03D5
 
 // For measurements of the antenna tuning
 #define CMD_MEASURE_ANTENNA_TUNING 0x0400
@@ -1378,6 +1494,9 @@ typedef struct {
 
 // For Atmel CryptoRF
 #define CMD_HF_CRYPTORF_SIM 0x0820
+
+// For Topaz (NFC Forum Type 1 Tag)
+#define CMD_HF_TOPAZ_SIMULATE 0x0830
 
 // Gen 3 magic cards
 #define CMD_HF_MIFARE_GEN3UID 0x0850
@@ -1488,6 +1607,8 @@ typedef struct {
 // support nested authentication attack
 #define FLAG_NESTED_AUTH_ATTACK 0x0800
 #define FLAG_MF_ALLOW_OOB_AUTH 0x1000
+// hf 14a sim: I-blocks go to the client
+#define FLAG_SIM_APDU 0x2000
 
 #define MODE_SIM_CSN 0
 #define MODE_EXIT_AFTER_MAC 1
@@ -1647,6 +1768,17 @@ typedef struct {
 /* Bootrom de-frames BWM DATA_FORWARD as a byte stream (OLD cmds may span frames) */
 #define DEVICE_INFO_FLAG_UNDERSTANDS_BWM_STREAM (1 << 9)
 
+/* Bootrom accepts several CMD_FINISH_WRITE in flight over USB, each padded to whole 64 byte USB packets.
+   Bit 10 skipped, used by #3955 test bootroms. */
+#define DEVICE_INFO_FLAG_UNDERSTANDS_WRITE_PIPELINE (1 << 11)
+
+/* Bootrom answers CMD_FLASH_CRC with the CRC32 of a flash range, to verify a write */
+#define DEVICE_INFO_FLAG_UNDERSTANDS_FLASH_CRC (1 << 13)
+
+/* SAM7S512 bootrom can program both flash banks at the same time, asked with START_FLASH_DUAL_PLANE.
+   Early test bootroms set this bit without DEVICE_INFO_FLAG_UNDERSTANDS_FLASH_CRC; the client then doesn't use it. */
+#define DEVICE_INFO_FLAG_UNDERSTANDS_DUAL_PLANE (1 << 12)
+
 #define BL_VERSION_MAJOR(version) ((uint32_t)(version) >> 22)
 #define BL_VERSION_MINOR(version) (((uint32_t)(version) >> 12) & 0x3ff)
 #define BL_VERSION_PATCH(version) ((uint32_t)(version) & 0xfff)
@@ -1667,5 +1799,7 @@ typedef struct {
    is given as third parameter */
 
 #define START_FLASH_MAGIC 0x54494f44 // 'DOIT'
+// Third parameter instead: no bootrom writes, and both banks may be programmed at the same time
+#define START_FLASH_DUAL_PLANE 0x4c415544 // 'DUAL'
 
 #endif

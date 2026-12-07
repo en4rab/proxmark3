@@ -310,7 +310,9 @@ endif(CMAKE_COMPILER_IS_GNUCXX)
 add_subdirectory(${PM3_ROOT}/client/deps deps)
 
 set (TARGET_SOURCES
+        ${PM3_ROOT}/common/bitstream.c
         ${PM3_ROOT}/common/commonutil.c
+        ${PM3_ROOT}/common/rtttl.c
         ${PM3_ROOT}/common/util_posix.c
         ${PM3_ROOT}/common/bucketsort.c
         ${PM3_ROOT}/common/crapto1/crapto1.c
@@ -320,7 +322,9 @@ set (TARGET_SOURCES
         ${PM3_ROOT}/common/crc32.c
         ${PM3_ROOT}/common/crc64.c
         ${PM3_ROOT}/common/lfdemod.c
+        ${PM3_ROOT}/common/lfnedap.c
         ${PM3_ROOT}/common/legic_prng.c
+        ${PM3_ROOT}/common/iclass_legrec.c
         ${PM3_ROOT}/common/iso15693tools.c
         ${PM3_ROOT}/common/cardhelper.c
         ${PM3_ROOT}/common/generator.c
@@ -402,6 +406,9 @@ set (TARGET_SOURCES
         ${PM3_ROOT}/client/src/atrs.c
         ${PM3_ROOT}/client/src/cmdanalyse.c
         ${PM3_ROOT}/client/src/cmdbwm.c
+        ${PM3_ROOT}/client/src/cmdpm5.c
+        ${PM3_ROOT}/client/src/cmdhwcep.c
+        ${PM3_ROOT}/client/src/cmdhwceplogic.c
         ${PM3_ROOT}/client/src/cmdcrc.c
         ${PM3_ROOT}/client/src/cmddata.c
         ${PM3_ROOT}/client/src/cmdflashmem.c
@@ -478,6 +485,7 @@ set (TARGET_SOURCES
         ${PM3_ROOT}/client/src/cmdlfnoralsy.c
         ${PM3_ROOT}/client/src/cmdlfpac.c
         ${PM3_ROOT}/client/src/cmdlfparadox.c
+        ${PM3_ROOT}/client/src/cmdlfpaxton.c
         ${PM3_ROOT}/client/src/cmdlfpcf7931.c
         ${PM3_ROOT}/client/src/cmdlfpresco.c
         ${PM3_ROOT}/client/src/cmdlfpyramid.c

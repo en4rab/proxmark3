@@ -403,7 +403,7 @@ static int iso15_error_handling_card_response(uint8_t *d, uint16_t n) {
     return PM3_SUCCESS;
 }
 
-// hf 15 info requests: also report the 0F and 10 errors that block reads take as the end of the memory
+// single requests: also report the 0F and 10 errors that block reads take as the end of the memory
 static int iso15_info_error_handling(uint8_t *d, uint16_t n) {
     int res = iso15_error_handling_card_response(d, n);
     if (res == PM3_EOUTOFBOUND) {
@@ -441,11 +441,44 @@ static bool iso15_tag_size_ok(const iso15_tag_t *tag) {
 }
 
 
+// true when the tag answered with ISO15693 error 0x01 (command not supported)
+static bool iso15_is_cmd_not_supported(const uint8_t *d, uint16_t n) {
+    return (n >= 4 &&
+            CheckCrc15(d, n) &&
+            ((d[0] & ISO15_RES_ERROR) == ISO15_RES_ERROR) &&
+            (d[1] == ISO15_ERROR_CMD_NOT_SUP));
+}
+
+// true when the tag answered with ISO15693 error 0x03 (option not supported)
+static bool iso15_is_option_not_supported(const uint8_t *d, uint16_t n) {
+    return (n >= 4 &&
+            CheckCrc15(d, n) &&
+            ((d[0] & ISO15_RES_ERROR) == ISO15_RES_ERROR) &&
+            (d[1] == ISO15_ERROR_CMD_OPTION));
+}
+
+// sends a READ again without OPTION, packet->rawlen includes the crc
+static int iso15_resend_without_option(iso15_raw_cmd_t *packet, PacketResponseNG *resp) {
+    PrintAndLogEx(INFO, "Tag does not support OPTION flag, reading without it");
+    packet->raw[0] &= ~ISO15_REQ_OPTION;
+    AddCrc15(packet->raw, packet->rawlen - 2);
+
+    clearCommandBuffer();
+    SendCommandNG(CMD_HF_ISO15693_COMMAND, (uint8_t *)packet, ISO15_RAW_LEN(packet->rawlen));
+    if (WaitForResponseTimeout(CMD_HF_ISO15693_COMMAND, resp, 2000) == false) {
+        PrintAndLogEx(DEBUG, "iso15693 timeout");
+        return PM3_ETIMEOUT;
+    }
+    return PM3_SUCCESS;
+}
+
 // fast method to just read the UID of a tag (collision detection not supported)
 //  *buf should be large enough to fit the 64bit uid
+//  *dsfid receives DSFID when non-NULL
 //  fast: true for high-speed (1 out of 4), false for low-speed (1 out of 256)
+//  keep_field: leave the reader field on afterwards
 // returns 1 if succeeded
-static int getUID(bool fast, bool verbose, bool loop, uint8_t *buf) {
+static int getUID_ex(bool fast, bool verbose, bool loop, bool keep_field, uint8_t *buf, uint8_t *dsfid) {
 
     uint8_t approxlen = 5;
     iso15_raw_cmd_t *packet = (iso15_raw_cmd_t *)calloc(1, sizeof(iso15_raw_cmd_t) + approxlen);
@@ -467,6 +500,10 @@ static int getUID(bool fast, bool verbose, bool loop, uint8_t *buf) {
         packet->flags |= ISO15_HIGH_SPEED;
     }
 
+    if (keep_field) {
+        packet->flags |= ISO15_NO_DISCONNECT;
+    }
+
     int res = PM3_ESOFT;
     do {
         clearCommandBuffer();
@@ -478,6 +515,10 @@ static int getUID(bool fast, bool verbose, bool loop, uint8_t *buf) {
 
                 if (buf) {
                     memcpy(buf, resp.data.asBytes + 2, 8);
+                }
+
+                if (dsfid) {
+                    *dsfid = resp.data.asBytes[1];
                 }
 
                 if (verbose) {
@@ -500,10 +541,14 @@ static int getUID(bool fast, bool verbose, bool loop, uint8_t *buf) {
     return res;
 }
 
+static int getUID(bool fast, bool verbose, bool loop, uint8_t *buf) {
+    return getUID_ex(fast, verbose, loop, false, buf, NULL);
+}
+
 // used with 'hf search'
-bool readHF15Uid(bool loop, bool verbose) {
+bool readHF15Uid(bool loop, bool verbose, bool keep_field) {
     uint8_t uid[ISO15693_UID_LENGTH] = {0};
-    if (getUID(true, verbose, loop, uid) != PM3_SUCCESS) {
+    if (getUID_ex(true, verbose, loop, keep_field, uid, NULL) != PM3_SUCCESS) {
         return false;
     }
     return true;
@@ -1232,10 +1277,11 @@ static int CmdHF15Info(const char *Cmd) {
     packet->raw[packet->rawlen++] = arg_get_raw_flag(uidlen, unaddressed, scan, add_option);
     packet->raw[packet->rawlen++] = ISO15693_GET_SYSTEM_INFO;
 
+    uint8_t dsfid = 0;
     if (unaddressed == false) {
         if (scan) {
             PrintAndLogEx(INFO, "Using scan mode");
-            if (getUID(fast, false, false, uid) != PM3_SUCCESS) {
+            if (getUID_ex(fast, false, false, false, uid, &dsfid) != PM3_SUCCESS) {
                 PrintAndLogEx(WARNING, "no tag found");
                 free(packet);
                 return PM3_EINVARG;
@@ -1278,6 +1324,19 @@ static int CmdHF15Info(const char *Cmd) {
     }
 
     uint8_t *d = resp.data.asBytes;
+
+    if (iso15_is_cmd_not_supported(d, resp.length) && uidlen == ISO15693_UID_LENGTH) {
+        PrintAndLogEx(NORMAL, "");
+        PrintAndLogEx(INFO, "--- " _CYAN_("Tag Information") " ---------------------------");
+        PrintAndLogEx(SUCCESS, "UID....... " _GREEN_("%s"), iso15693_sprintUID(NULL, uid));
+        printTagInfo_15(uid);
+        if (scan) {
+            PrintAndLogEx(SUCCESS, "DSFID..... 0x%02X", dsfid);
+        }
+        PrintAndLogEx(WARNING, "Tag does not support GET_SYSTEM_INFO (0x2B)");
+        PrintAndLogEx(NORMAL, "");
+        return PM3_SUCCESS;
+    }
 
     int res = iso15_info_error_handling(d, resp.length);
     if (res != PM3_SUCCESS) {
@@ -1747,17 +1806,20 @@ static int CmdHF15Reader(const char *Cmd) {
         return reader_single_tag(fast, loop, afi_buf, afi_len);
     }
 
-    readHF15Uid(loop, true);
+    readHF15Uid(loop, true, false);
     return PM3_SUCCESS;
 }
 
-static void hf15EmlClear(void) {
+static int hf15EmlClear(void) {
     clearCommandBuffer();
     SendCommandNG(CMD_HF_ISO15693_EML_CLEAR, NULL, 0);
     PacketResponseNG resp;
     if (WaitForResponseTimeout(CMD_HF_ISO15693_EML_CLEAR, &resp, 2500) == false) {
         PrintAndLogEx(WARNING, "timeout while waiting for reply");
+        return PM3_ETIMEOUT;
     }
+    PrintEmulatorAllocError(resp.status);
+    return resp.status;
 }
 
 static int hf15EmlSetMem(const uint8_t *data, uint16_t count, size_t offset) {
@@ -1785,7 +1847,7 @@ static int hf15EmlSetMem(const uint8_t *data, uint16_t count, size_t offset) {
     clearCommandBuffer();
     SendCommandNG(CMD_HF_ISO15693_EML_SETMEM, (uint8_t *)payload, paylen);
     free(payload);
-    return PM3_SUCCESS;
+    return WaitForEmulatorWrite(CMD_HF_ISO15693_EML_SETMEM);
 }
 
 static int CmdHF15ELoad(const char *Cmd) {
@@ -1840,7 +1902,11 @@ static int CmdHF15ELoad(const char *Cmd) {
 
     PrintAndLogEx(INFO, "Clearing emulator memory");
     fflush(stdout);
-    hf15EmlClear();
+    // a timeout is not fatal, the upload below reports its own result
+    if (hf15EmlClear() == PM3_EMALLOC) {
+        free(tag);
+        return PM3_EMALLOC;
+    }
 
     PrintAndLogEx(INFO, "Uploading to emulator memory");
     PrintAndLogEx(INFO, "." NOLF);
@@ -1858,10 +1924,12 @@ static int CmdHF15ELoad(const char *Cmd) {
         }
 
         uint16_t bytestosend = MIN(chuncksize, bytes_read);
-        if (hf15EmlSetMem((uint8_t *)tag + offset, bytestosend, offset) != PM3_SUCCESS) {
+        res = hf15EmlSetMem((uint8_t *)tag + offset, bytestosend, offset);
+        if (res != PM3_SUCCESS) {
             PrintAndLogEx(FAILED, "Can't set emulator memory at offest: %zu / 0x%zx", offset, offset);
+            g_conn.block_after_ACK = false;
             free(tag);
-            return PM3_ESOFT;
+            return res;
         }
         PrintAndLogEx(NORMAL, "." NOLF);
         fflush(stdout);
@@ -2112,14 +2180,40 @@ static int CmdHF15Sim(const char *Cmd) {
         PrintAndLogEx(SUCCESS, "Start simulating UID... " _YELLOW_("%s"), iso15693_sprintUID(NULL, resp.data.asBytes));
     }
 
-    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " to abort simulation");
+    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " or " _GREEN_("<Enter>") " to abort simulation");
 
     clearCommandBuffer();
     SendCommandNG(CMD_HF_ISO15693_SIMULATE, (uint8_t *)&payload, sizeof(payload));
-    WaitForResponseTimeout(CMD_HF_ISO15693_SIMULATE, &resp, timeout);
-    if (timeout != (size_t) - 1) {
-        SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
+
+    uint64_t t0 = msclock();
+    bool replied = false;
+    for (;;) {
+        if (WaitForResponseTimeoutNoExtend(CMD_HF_ISO15693_SIMULATE, &resp, 100)) {
+            replied = true;
+            break;
+        }
+
+        if (IsCommunicationThreadDead()) {
+            return PM3_EIO;
+        }
+
+        if (kbd_enter_pressed() || ((timeout != (size_t) - 1) && (msclock() - t0 >= timeout))) {
+            break;
+        }
     }
+
+    // stopped by <Enter> or by our timeout: the device is still simulating
+    if (replied == false) {
+        int res = StopSimulation(CMD_HF_ISO15693_SIMULATE, NULL);
+        if (res != PM3_SUCCESS) {
+            return res;
+        }
+    } else if (resp.status != PM3_SUCCESS) {
+        // the device ended the simulation on an error
+        PrintAndLogEx(FAILED, "Simulation failed ( %d )", resp.status);
+        return resp.status;
+    }
+
     PrintAndLogEx(INFO, "Done!");
     return PM3_SUCCESS;
 }
@@ -2193,7 +2287,7 @@ static int CmdHF15WriteAfi(const char *Cmd) {
     CLIParserContext *ctx;
     CLIParserInit(&ctx, "hf 15 writeafi",
                   "Write AFI on card",
-                  "hf 15 writeafi -* --afi 12\n"
+                  "hf 15 writeafi --afi 12\n"
                   "hf 15 writeafi -u E011223344556677 --afi 12 -p 0F0F0F0F"
                  );
 
@@ -2218,7 +2312,7 @@ static int CmdHF15WriteAfi(const char *Cmd) {
     int uidlen = 0;
     CLIGetHexWithReturn(ctx, 1, payload.uid, &uidlen);
 
-    payload.afi = arg_get_int_def(ctx, 2, 0);
+    int afi = arg_get_int_def(ctx, 2, 0);
 
     int pwdlen;
     CLIGetHexWithReturn(ctx, 3, payload.pwd, &pwdlen);
@@ -2233,6 +2327,7 @@ static int CmdHF15WriteAfi(const char *Cmd) {
     payload.use_uid = false;
     if (uidlen == ISO15693_UID_LENGTH) {
         payload.use_uid = true;
+        reverse_array(payload.uid, ISO15693_UID_LENGTH);
     }
 
     // sanity checks
@@ -2245,6 +2340,12 @@ static int CmdHF15WriteAfi(const char *Cmd) {
         PrintAndLogEx(WARNING, "password must be 4 hex bytes if provided");
         return PM3_ESOFT;
     }
+
+    if ((afi < 0) || (afi > 255)) {
+        PrintAndLogEx(WARNING, "AFI must be 0-255, got ( " _RED_("%d") " )", afi);
+        return PM3_EINVARG;
+    }
+    payload.afi = afi;
 
     PacketResponseNG resp;
     clearCommandBuffer();
@@ -2308,6 +2409,21 @@ static int CmdHF15WriteDsfid(const char *Cmd) {
         return PM3_EINVARG;
     }
 
+    if (uidlen != 0 && uidlen != ISO15693_UID_LENGTH) {
+        PrintAndLogEx(WARNING, "UID must include 8 hex bytes, got ( " _RED_("%i") " )", uidlen);
+        return PM3_EINVARG;
+    }
+
+    if ((dsfid < 0) || (dsfid > 255)) {
+        PrintAndLogEx(WARNING, "DSFID must be 0-255, got ( " _RED_("%d") " )", dsfid);
+        return PM3_EINVARG;
+    }
+
+    // default fallback to scan for tag.
+    if (unaddressed == false && uidlen != ISO15693_UID_LENGTH) {
+        scan = true;
+    }
+
     // request to be sent to device/card
     uint16_t approxlen = 2 + ISO15693_UID_LENGTH + 1 + 2;
     iso15_raw_cmd_t *packet = (iso15_raw_cmd_t *)calloc(1, sizeof(iso15_raw_cmd_t) + approxlen);
@@ -2329,6 +2445,8 @@ static int CmdHF15WriteDsfid(const char *Cmd) {
                 return PM3_EINVARG;
             }
             uidlen = ISO15693_UID_LENGTH;
+        } else {
+            reverse_array(uid, ISO15693_UID_LENGTH);
         }
 
         if (uidlen == ISO15693_UID_LENGTH) {
@@ -2368,6 +2486,66 @@ static int CmdHF15WriteDsfid(const char *Cmd) {
 
     PrintAndLogEx(NORMAL, "");
     PrintAndLogEx(SUCCESS, "Wrote DSFID 0x%02X ( " _GREEN_("ok") " )", dsfid);
+    return PM3_SUCCESS;
+}
+
+// GET_MULTIPLE_BLOCK_SECURITY_STATUS, for tags that leave the lock status out of READ
+// uid in wire order, NULL for unaddressed. Silent, callers report a failure
+static int hf_15_read_secstatus(uint8_t pm3flags, uint8_t flags, const uint8_t *uid, uint8_t blockno, uint16_t blockcnt, uint8_t *locks) {
+
+    if ((blockcnt < 1) || ((blockno + blockcnt) > 256)) {
+        return PM3_EINVARG;
+    }
+
+    // flags, cmd, uid, first block, count, crc
+    uint16_t approxlen = 2 + ISO15693_UID_LENGTH + 2 + 2;
+    iso15_raw_cmd_t *packet = (iso15_raw_cmd_t *)calloc(1, sizeof(iso15_raw_cmd_t) + approxlen);
+    if (packet == NULL) {
+        PrintAndLogEx(WARNING, "Failed to allocate memory");
+        return PM3_EMALLOC;
+    }
+
+    packet->raw[packet->rawlen++] = (flags & ~ISO15_REQ_OPTION);
+    packet->raw[packet->rawlen++] = ISO15693_READ_MULTI_SECSTATUS;
+
+    if (uid) {
+        memcpy(packet->raw + packet->rawlen, uid, ISO15693_UID_LENGTH);
+        packet->rawlen += ISO15693_UID_LENGTH;
+    }
+
+    packet->raw[packet->rawlen++] = blockno;
+    // 0 means 1 block
+    packet->raw[packet->rawlen++] = (uint8_t)(blockcnt - 1);
+
+    AddCrc15(packet->raw, packet->rawlen);
+    packet->rawlen += 2;
+    packet->flags = pm3flags;
+
+    clearCommandBuffer();
+    SendCommandNG(CMD_HF_ISO15693_COMMAND, (uint8_t *)packet, ISO15_RAW_LEN(packet->rawlen));
+    free(packet);
+
+    PacketResponseNG resp;
+    if (WaitForResponseTimeout(CMD_HF_ISO15693_COMMAND, &resp, 2000) == false) {
+        PrintAndLogEx(DEBUG, "iso15693 timeout");
+        return PM3_ETIMEOUT;
+    }
+
+    if (resp.status != PM3_SUCCESS) {
+        return resp.status;
+    }
+
+    // flags, one status byte per block, crc
+    uint8_t *d = resp.data.asBytes;
+    if ((resp.length != (1 + blockcnt + 2)) || (CheckCrc15(d, resp.length) == false)) {
+        return PM3_EWRONGANSWER;
+    }
+
+    if ((d[0] & ISO15_RES_ERROR) == ISO15_RES_ERROR) {
+        return PM3_EWRONGANSWER;
+    }
+
+    memcpy(locks, d + 1, blockcnt);
     return PM3_SUCCESS;
 }
 
@@ -2436,8 +2614,8 @@ static int CmdHF15Dump(const char *Cmd) {
         scan = true;
     }
 
-    // request to be sent to device/card
-    uint16_t approxlen = 2 + ISO15693_UID_LENGTH + 1 + 2;
+    // request to be sent to device/card (room for READ_MULTI_BLOCK fallback: blk + cnt)
+    uint16_t approxlen = 2 + ISO15693_UID_LENGTH + 2 + 2;
     iso15_raw_cmd_t *packet = (iso15_raw_cmd_t *)calloc(1, sizeof(iso15_raw_cmd_t) + approxlen);
     if (packet == NULL) {
         PrintAndLogEx(WARNING, "Failed to allocate memory");
@@ -2457,11 +2635,12 @@ static int CmdHF15Dump(const char *Cmd) {
     packet->raw[packet->rawlen++] = ISO15693_GET_SYSTEM_INFO;
 
     bool used_uid = false;
+    uint8_t dsfid = 0;
     if (unaddressed == false) {
         // default fallback to scan for tag. Overriding unaddress parameter
         if (scan) {
             PrintAndLogEx(INFO, "Using scan mode");
-            if (getUID(fast, verbose, false, uid) != PM3_SUCCESS) {
+            if (getUID_ex(fast, verbose, false, false, uid, &dsfid) != PM3_SUCCESS) {
                 free(packet);
                 free(tag);
                 PrintAndLogEx(WARNING, "no tag found");
@@ -2510,19 +2689,24 @@ static int CmdHF15Dump(const char *Cmd) {
     uint8_t *d = resp.data.asBytes;
     uint8_t dCpt = 10;
 
-    int res = iso15_error_handling_card_response(d, resp.length);
-    if (res == PM3_ECRC) {
-        free(tag);
-        free(packet);
-        DropField();
-        return res;
-    }
+    bool sysinfo_ok = false;
+    if (iso15_is_cmd_not_supported(d, resp.length)) {
+        PrintAndLogEx(INFO, "Tag does not support GET_SYSTEM_INFO, using defaults");
+    } else {
+        int res = iso15_error_handling_card_response(d, resp.length);
+        if (res == PM3_ECRC) {
+            free(tag);
+            free(packet);
+            DropField();
+            return res;
+        }
 
-    bool sysinfo_ok = (res == PM3_SUCCESS);
-    uint16_t need = iso15_sysinfo_min_len(d[1]);
-    if (sysinfo_ok && (resp.length < need)) {
-        PrintAndLogEx(WARNING, "systeminfo answer too short ( %d bytes, expected %u ), using defaults", resp.length, need);
-        sysinfo_ok = false;
+        sysinfo_ok = (res == PM3_SUCCESS);
+        uint16_t need = iso15_sysinfo_min_len(d[1]);
+        if (sysinfo_ok && (resp.length < need)) {
+            PrintAndLogEx(WARNING, "systeminfo answer too short ( %d bytes, expected %u ), using defaults", resp.length, need);
+            sysinfo_ok = false;
+        }
     }
 
     if (sysinfo_ok) {
@@ -2531,6 +2715,8 @@ static int CmdHF15Dump(const char *Cmd) {
         // optional fields follow the UID in flag order, only when their flag is set
         if (d[1] & 0x01) {
             tag->dsfid = d[dCpt++];
+        } else {
+            tag->dsfid = dsfid;
         }
 
         if (d[1] & 0x02) {
@@ -2554,8 +2740,12 @@ static int CmdHF15Dump(const char *Cmd) {
         }
 
     } else {
-        tag->uid[0] = 0xE0;
-        tag->dsfid = 0;
+        if (used_uid) {
+            memcpy(tag->uid, uid, sizeof(tag->uid));
+        } else {
+            tag->uid[7] = 0xE0;
+        }
+        tag->dsfid = dsfid;
         tag->afi = 0;
         // Set tag memory layout values (if can't be read in SYSINFO)
         tag->bytesPerPage = blocksize;
@@ -2569,10 +2759,9 @@ static int CmdHF15Dump(const char *Cmd) {
         return PM3_EINVARG;
     }
 
-    // add length for blockno (1)
-    packet->rawlen++;
     packet->raw[0] |= ISO15_REQ_OPTION; // Add option to dump lock status
-    packet->raw[1] = ISO15693_READBLOCK;
+    uint8_t blk_offset = used_uid ? (2 + ISO15693_UID_LENGTH) : 2;
+    bool use_read_multi = false;
 
     packet->flags = (ISO15_READ_RESPONSE | ISO15_NO_DISCONNECT);
     if (fast) {
@@ -2583,15 +2772,17 @@ static int CmdHF15Dump(const char *Cmd) {
 
     int blocknum = 0;
     bool end_of_memory = false;
+    bool no_lock = false;
 
     for (int retry = 0; (retry < 2 && blocknum < tag->pagesCount); retry++) {
-        if (used_uid) {
-            packet->raw[10] = (uint8_t)blocknum & 0xFF;
-            AddCrc15(packet->raw, 11);
-        } else {
-            packet->raw[2] = (uint8_t)blocknum & 0xFF;
-            AddCrc15(packet->raw, 3);
+        packet->raw[1] = use_read_multi ? ISO15693_READ_MULTI_BLOCK : ISO15693_READBLOCK;
+        packet->raw[blk_offset] = (uint8_t)blocknum & 0xFF;
+        uint16_t cmdlen = blk_offset + 1;
+        if (use_read_multi) {
+            packet->raw[cmdlen++] = 0; // 0 = 1 block
         }
+        AddCrc15(packet->raw, cmdlen);
+        packet->rawlen = cmdlen + 2;
 
         clearCommandBuffer();
         SendCommandNG(CMD_HF_ISO15693_COMMAND, (uint8_t *)packet, ISO15_RAW_LEN(packet->rawlen));
@@ -2614,6 +2805,22 @@ static int CmdHF15Dump(const char *Cmd) {
 
             if ((d[0] & ISO15_RES_ERROR) == ISO15_RES_ERROR) {
 
+                // EM4034 lacks READ_SINGLE_BLOCK; fall back to READ_MULTI_BLOCK (1 block)
+                if (blocknum == 0 && use_read_multi == false && resp.length >= 4 && d[1] == ISO15_ERROR_CMD_NOT_SUP) {
+                    PrintAndLogEx(INFO, "Tag does not support READ_SINGLE_BLOCK, falling back to READ_MULTI_BLOCK");
+                    use_read_multi = true;
+                    retry = -1;
+                    continue;
+                }
+
+                // option not supported, read without lock status
+                if (blocknum == 0 && (packet->raw[0] & ISO15_REQ_OPTION) && iso15_is_option_not_supported(d, resp.length)) {
+                    PrintAndLogEx(INFO, "Tag does not support OPTION flag, reading without it");
+                    packet->raw[0] &= ~ISO15_REQ_OPTION;
+                    retry = -1;
+                    continue;
+                }
+
                 // heuristic determine end of available memory
                 if (d[1] == 0x0F || d[1] == 0x10) {
                     end_of_memory = true;
@@ -2626,7 +2833,9 @@ static int CmdHF15Dump(const char *Cmd) {
             }
 
             // flags, lock status, block data, CRC
-            if (resp.length != (2 + tag->bytesPerPage + 2)) {
+            // some tags ignore OPTION and leave out the lock status
+            bool has_lock = (resp.length == (2 + tag->bytesPerPage + 2));
+            if ((has_lock == false) && (resp.length != (1 + tag->bytesPerPage + 2))) {
                 PrintAndLogEx(NORMAL, "");
                 PrintAndLogEx(FAILED, "block %d answer is %d bytes, expected %d for a %u byte block",
                               blocknum, resp.length, 2 + tag->bytesPerPage + 2, tag->bytesPerPage);
@@ -2638,15 +2847,40 @@ static int CmdHF15Dump(const char *Cmd) {
                 continue;
             }
 
-            tag->locks[blocknum] = d[1];
+            if (has_lock) {
+                tag->locks[blocknum] = d[1];
+            } else {
+                tag->locks[blocknum] = 0;
+                no_lock = true;
+            }
 
             // copy read data
-            memcpy(&tag->data[blocknum * tag->bytesPerPage], d + 2, tag->bytesPerPage);
+            memcpy(&tag->data[blocknum * tag->bytesPerPage], d + ((has_lock) ? 2 : 1), tag->bytesPerPage);
 
-            retry = 0;
+            retry = -1;
             blocknum++;
 
             PrintAndLogEx(INPLACE, "blk %3d", blocknum);
+        }
+    }
+
+    // ask separately for the lock status READ left out, in chunks
+    if (no_lock && (blocknum > 0)) {
+        uint8_t pm3flags = (ISO15_READ_RESPONSE | ISO15_NO_DISCONNECT);
+        if (fast) {
+            pm3flags |= ISO15_HIGH_SPEED;
+        }
+
+        bool lock_ok = true;
+        for (int i = 0; lock_ok && (i < blocknum); i += 64) {
+            int n = MIN(64, blocknum - i);
+            lock_ok = (hf_15_read_secstatus(pm3flags, packet->raw[0], (used_uid) ? uid : NULL, i, n, &tag->locks[i]) == PM3_SUCCESS);
+        }
+
+        if (lock_ok) {
+            no_lock = false;
+        } else {
+            memset(tag->locks, 0, sizeof(tag->locks));
         }
     }
 
@@ -2676,6 +2910,10 @@ static int CmdHF15Dump(const char *Cmd) {
 
     print_tag_15693(tag, dense_output, verbose);
 
+    if (no_lock) {
+        PrintAndLogEx(INFO, "Tag sent no lock status and has no security status command, lock status not read");
+    }
+
     if (incomplete) {
         PrintAndLogEx(WARNING, "Dump " _RED_("incomplete") ", read %d of %u blocks, not saved", blocknum, expected);
         PrintAndLogEx(HINT, "Hint: Reposition the card and try again");
@@ -2696,7 +2934,7 @@ static int CmdHF15Dump(const char *Cmd) {
         char *fptr = filename;
         PrintAndLogEx(INFO, "Using UID as filename");
         fptr += snprintf(fptr, sizeof(filename), "hf-15-");
-        FillFileNameByUID(fptr, SwapEndian64(uid, sizeof(uid), 8), "-dump", sizeof(uid));
+        FillFileNameByUID(fptr, SwapEndian64(tag->uid, sizeof(tag->uid), 8), "-dump", sizeof(tag->uid));
     }
 
     pm3_save_dump_json(filename, (uint8_t *)tag, sizeof(iso15_tag_t), jsf15_v5);
@@ -2901,8 +3139,18 @@ static int CmdHF15Readmulti(const char *Cmd) {
     CLIParserFree(ctx);
 
     // sanity checks
-    if (blockcnt > 6) {
-        PrintAndLogEx(WARNING, "Page count must be 6 or less, got ( " _RED_("%d") " )", blockcnt);
+    if ((blockno < 0) || (blockno > 255)) {
+        PrintAndLogEx(WARNING, "Page number must be 0-255, got ( " _RED_("%d") " )", blockno);
+        return PM3_EINVARG;
+    }
+
+    if ((blockcnt < 1) || (blockcnt > 6)) {
+        PrintAndLogEx(WARNING, "Page count must be 1-6, got ( " _RED_("%d") " )", blockcnt);
+        return PM3_EINVARG;
+    }
+
+    if ((blockno + blockcnt) > 256) {
+        PrintAndLogEx(WARNING, "Last page must be 255 or less, got ( " _RED_("%d") " )", blockno + blockcnt - 1);
         return PM3_EINVARG;
     }
 
@@ -2911,9 +3159,20 @@ static int CmdHF15Readmulti(const char *Cmd) {
         return PM3_EINVARG;
     }
 
+    if (uidlen != 0 && uidlen != ISO15693_UID_LENGTH) {
+        PrintAndLogEx(WARNING, "UID must include 8 hex bytes, got ( " _RED_("%i") " )", uidlen);
+        return PM3_EINVARG;
+    }
+
     if (blocksize < 4) {
         PrintAndLogEx(WARNING, "Blocksize too small, using default 4 bytes");
         blocksize = 4;
+    }
+
+    // ISO15693 block size field is 5 bits
+    if (blocksize > 32) {
+        PrintAndLogEx(WARNING, "Blocksize too large, using maximum 32 bytes");
+        blocksize = 32;
     }
 
     // enforcing add_option in order to get lock-info
@@ -2979,43 +3238,98 @@ static int CmdHF15Readmulti(const char *Cmd) {
 
     clearCommandBuffer();
     SendCommandNG(CMD_HF_ISO15693_COMMAND, (uint8_t *)packet, ISO15_RAW_LEN(packet->rawlen));
-    free(packet);
     PacketResponseNG resp;
     if (WaitForResponseTimeout(CMD_HF_ISO15693_COMMAND, &resp, 2000) == false) {
+        free(packet);
         PrintAndLogEx(FAILED, "iso15693 card timeout");
         return PM3_ETIMEOUT;
     }
+
+    if (iso15_is_option_not_supported(resp.data.asBytes, resp.length)) {
+        if (iso15_resend_without_option(packet, &resp) != PM3_SUCCESS) {
+            free(packet);
+            return PM3_ETIMEOUT;
+        }
+    }
+
+    bool sent_option = ((packet->raw[0] & ISO15_REQ_OPTION) == ISO15_REQ_OPTION);
+    free(packet);
 
     ISO15_ERROR_HANDLING_RESPONSE
 
     uint8_t *d = resp.data.asBytes;
 
-    ISO15_ERROR_HANDLING_CARD_RESPONSE(d, resp.length)
+    int res = iso15_info_error_handling(d, resp.length);
+    if (res != PM3_SUCCESS) {
+        return res;
+    }
+
+    // some tags ignore OPTION and leave out the lock bytes
+    bool has_lock = sent_option && ((resp.length - 3) != ((blockcnt + 1) * blocksize));
+    int lcklen = (has_lock) ? 1 : 0;
+    int stride = blocksize + lcklen;
 
     // 1 byte cmd,  1 lock byte,  4 / 8 bytes block size,  2 crc
-    if (resp.length > (1 + ((blockcnt + 1) * (blocksize + 1)) + 2)) {
+    if (resp.length > (1 + ((blockcnt + 1) * stride) + 2)) {
         PrintAndLogEx(WARNING, "got longer response. Check block size!");
+    }
+
+    // print only the blocks the tag sent
+    int got = (resp.length - 3) / stride;
+    if (got < (blockcnt + 1)) {
+        if (((resp.length - 3) % stride) != 0) {
+            PrintAndLogEx(WARNING, "got shorter response. Check block size!");
+        } else {
+            PrintAndLogEx(WARNING, "got shorter response, %d of %d pages", got, blockcnt + 1);
+        }
+
+        if (got == 0) {
+            return PM3_EWRONGANSWER;
+        }
+        blockcnt = got - 1;
+    }
+
+    uint8_t locks[6] = {0};
+    bool lock_ok = has_lock;
+    if (has_lock == false) {
+        uint8_t pm3flags = (ISO15_CONNECT | ISO15_READ_RESPONSE);
+        if (fast) {
+            pm3flags |= ISO15_HIGH_SPEED;
+        }
+        uint8_t flags = arg_get_raw_flag(uidlen, unaddressed, scan, add_option);
+        lock_ok = (hf_15_read_secstatus(pm3flags, flags, (unaddressed) ? NULL : uid, blockno, blockcnt + 1, locks) == PM3_SUCCESS);
     }
 
     // skip status byte
     int start = 1;
-    int stop = ((blockcnt + 1) * (blocksize + 1));
+    int stop = ((blockcnt + 1) * stride);
     int currblock = blockno;
 
     PrintAndLogEx(NORMAL, "");
+
+    if (lock_ok == false) {
+        PrintAndLogEx(INFO, "Tag sent no lock status and has no security status command");
+    } else if ((has_lock == false) && verbose) {
+        PrintAndLogEx(INFO, "Tag sent no lock status, read it with security status command");
+    }
+
     PrintAndLogEx(INFO, " #       | data         |lck| ascii");
     PrintAndLogEx(INFO, "---------+--------------+---+----------");
 
-    for (int i = start; i < stop; i += (blocksize + 1)) {
+    for (int i = start; i < stop; i += stride) {
+
+        uint8_t lock = (has_lock) ? d[i] : locks[currblock - blockno];
 
         char lck[16] = {0};
-        if (d[i]) {
-            snprintf(lck, sizeof(lck), _RED_("%d"), d[i]);
+        if (lock_ok == false) {
+            snprintf(lck, sizeof(lck), "-");
+        } else if (lock) {
+            snprintf(lck, sizeof(lck), _RED_("%d"), lock);
         } else {
-            snprintf(lck, sizeof(lck), "%d", d[i]);
+            snprintf(lck, sizeof(lck), "%d", lock);
         }
 
-        PrintAndLogEx(INFO, "%3d/0x%02X | %s | %s | %s", currblock, currblock, sprint_hex(d + i + 1, blocksize), lck, sprint_ascii(d + i + 1, blocksize));
+        PrintAndLogEx(INFO, "%3d/0x%02X | %s | %s | %s", currblock, currblock, sprint_hex(d + i + lcklen, blocksize), lck, sprint_ascii(d + i + lcklen, blocksize));
 
         currblock++;
     }
@@ -3061,8 +3375,18 @@ static int CmdHF15Readblock(const char *Cmd) {
     CLIParserFree(ctx);
 
     // sanity checks
+    if ((blockno < 0) || (blockno > 255)) {
+        PrintAndLogEx(WARNING, "Page number must be 0-255, got ( " _RED_("%d") " )", blockno);
+        return PM3_EINVARG;
+    }
+
     if ((scan + unaddressed + uid_set) > 1) {
         PrintAndLogEx(WARNING, "Select only one option /scan/unaddress/uid");
+        return PM3_EINVARG;
+    }
+
+    if (uidlen != 0 && uidlen != ISO15693_UID_LENGTH) {
+        PrintAndLogEx(WARNING, "UID must include 8 hex bytes, got ( " _RED_("%i") " )", uidlen);
         return PM3_EINVARG;
     }
 
@@ -3079,8 +3403,8 @@ static int CmdHF15Readblock(const char *Cmd) {
         add_option = true;
     }
 
-    // request to be sent to device/card
-    uint16_t approxlen = 2 + ISO15693_UID_LENGTH + 1 + 2;
+    // request to be sent to device/card (room for READ_MULTI_BLOCK fallback: blk + cnt)
+    uint16_t approxlen = 2 + ISO15693_UID_LENGTH + 2 + 2;
     iso15_raw_cmd_t *packet = (iso15_raw_cmd_t *)calloc(1, sizeof(iso15_raw_cmd_t) + approxlen);
     if (packet == NULL) {
         PrintAndLogEx(WARNING, "Failed to allocate memory");
@@ -3117,10 +3441,11 @@ static int CmdHF15Readblock(const char *Cmd) {
 
     // block no
     packet->raw[packet->rawlen++] = (uint8_t)blockno;
+    uint16_t cmdlen = packet->rawlen;
 
     // crc
-    AddCrc15(packet->raw,  packet->rawlen);
-    packet->rawlen += 2;
+    AddCrc15(packet->raw, cmdlen);
+    packet->rawlen = cmdlen + 2;
 
     packet->flags = (ISO15_CONNECT | ISO15_READ_RESPONSE);
     if (fast) {
@@ -3129,53 +3454,101 @@ static int CmdHF15Readblock(const char *Cmd) {
 
     clearCommandBuffer();
     SendCommandNG(CMD_HF_ISO15693_COMMAND, (uint8_t *)packet, ISO15_RAW_LEN(packet->rawlen));
-    free(packet);
     PacketResponseNG resp;
     if (WaitForResponseTimeout(CMD_HF_ISO15693_COMMAND, &resp, 2000) == false) {
+        free(packet);
         PrintAndLogEx(DEBUG, "iso15693 timeout");
         return PM3_ETIMEOUT;
     }
+
+    if (resp.status == PM3_ETEAROFF) {
+        free(packet);
+        return resp.status;
+    }
+
+    // EM4034 lacks READ_SINGLE_BLOCK; fall back to READ_MULTI_BLOCK (1 block)
+    if (iso15_is_cmd_not_supported(resp.data.asBytes, resp.length)) {
+        PrintAndLogEx(INFO, "Tag does not support READ_SINGLE_BLOCK, falling back to READ_MULTI_BLOCK");
+        packet->raw[1] = ISO15693_READ_MULTI_BLOCK;
+        packet->raw[cmdlen++] = 0; // 0 = 1 block
+        AddCrc15(packet->raw, cmdlen);
+        packet->rawlen = cmdlen + 2;
+
+        clearCommandBuffer();
+        SendCommandNG(CMD_HF_ISO15693_COMMAND, (uint8_t *)packet, ISO15_RAW_LEN(packet->rawlen));
+        if (WaitForResponseTimeout(CMD_HF_ISO15693_COMMAND, &resp, 2000) == false) {
+            free(packet);
+            PrintAndLogEx(DEBUG, "iso15693 timeout");
+            return PM3_ETIMEOUT;
+        }
+    }
+
+    if (iso15_is_option_not_supported(resp.data.asBytes, resp.length)) {
+        if (iso15_resend_without_option(packet, &resp) != PM3_SUCCESS) {
+            free(packet);
+            return PM3_ETIMEOUT;
+        }
+    }
+
+    bool sent_option = ((packet->raw[0] & ISO15_REQ_OPTION) == ISO15_REQ_OPTION);
+    free(packet);
 
     ISO15_ERROR_HANDLING_RESPONSE
 
     uint8_t *d = resp.data.asBytes;
 
-    ISO15_ERROR_HANDLING_CARD_RESPONSE(d, resp.length)
+    int res = iso15_info_error_handling(d, resp.length);
+    if (res != PM3_SUCCESS) {
+        return res;
+    }
+
+    // flags, lock status, data, CRC
+    // some tags ignore OPTION and leave out the lock status
+    bool has_lock = sent_option && ((resp.length - 3) != blocksize);
+    uint8_t offset = (has_lock) ? 2 : 1;
+    int datalen = resp.length - offset - 2;
+    if (datalen < 1) {
+        PrintAndLogEx(FAILED, "iso15693 block answer too short ( %d bytes )", resp.length);
+        return PM3_EWRONGANSWER;
+    }
+
+    uint8_t lock = (has_lock) ? d[1] : 0;
+    bool lock_ok = has_lock;
+    if (has_lock == false) {
+        uint8_t pm3flags = (ISO15_CONNECT | ISO15_READ_RESPONSE);
+        if (fast) {
+            pm3flags |= ISO15_HIGH_SPEED;
+        }
+        uint8_t flags = arg_get_raw_flag(uidlen, unaddressed, scan, add_option);
+        lock_ok = (hf_15_read_secstatus(pm3flags, flags, (unaddressed) ? NULL : uid, blockno, 1, &lock) == PM3_SUCCESS);
+    }
 
     // print response
     char lck[16] = {0};
-    if (d[1]) {
-        snprintf(lck, sizeof(lck), _RED_("%d"), d[1]);
+    if (lock_ok == false) {
+        snprintf(lck, sizeof(lck), "-");
+    } else if (lock) {
+        snprintf(lck, sizeof(lck), _RED_("%d"), lock);
     } else {
-        snprintf(lck, sizeof(lck), "%d", d[1]);
+        snprintf(lck, sizeof(lck), "%d", lock);
     }
 
     PrintAndLogEx(NORMAL, "");
 
-    uint8_t offset = 2;
-
-    bool got_blocksize8 = (resp.length > 8);
-
-    if (got_blocksize8)  {
-        PrintAndLogEx(INFO, "#%3d        |lck| ascii", blockno);
-        PrintAndLogEx(INFO, "------------+---+------");
-        PrintAndLogEx(INFO, "%s| %s | %s"
-                      , sprint_hex(d + offset, 8)
-                      , lck
-                      , sprint_ascii(d + offset, 8)
-                     );
-        PrintAndLogEx(INFO, "------------+---+------");
-
-    } else {
-        PrintAndLogEx(INFO, "#%3d        |lck| ascii", blockno);
-        PrintAndLogEx(INFO, "------------+---+------");
-        PrintAndLogEx(INFO, "%s| %s | %s"
-                      , sprint_hex(d + offset, 4)
-                      , lck
-                      , sprint_ascii(d + offset, 4)
-                     );
-        PrintAndLogEx(INFO, "------------+---+------");
+    if (lock_ok == false) {
+        PrintAndLogEx(INFO, "Tag sent no lock status and has no security status command");
+    } else if ((has_lock == false) && verbose) {
+        PrintAndLogEx(INFO, "Tag sent no lock status, read it with security status command");
     }
+
+    PrintAndLogEx(INFO, "#%3d        |lck| ascii", blockno);
+    PrintAndLogEx(INFO, "------------+---+------");
+    PrintAndLogEx(INFO, "%s| %s | %s"
+                  , sprint_hex(d + offset, datalen)
+                  , lck
+                  , sprint_ascii(d + offset, datalen)
+                 );
+    PrintAndLogEx(INFO, "------------+---+------");
 
     PrintAndLogEx(NORMAL, "");
     return PM3_SUCCESS;
@@ -3184,8 +3557,8 @@ static int CmdHF15Readblock(const char *Cmd) {
 static int hf_15_write_blk(const uint8_t *pm3flags, uint16_t flags, const uint8_t *uid, bool fast, uint8_t blockno, const uint8_t *data, uint8_t dlen) {
 
     // request to be sent to device/card
-    //   2 + 8 + 1 + (4|8) + 2
-    uint8_t approxlen = 21;
+    //   2 + 8 + 1 + dlen + 2
+    uint16_t approxlen = 2 + ISO15693_UID_LENGTH + 1 + dlen + 2;
     iso15_raw_cmd_t *packet = (iso15_raw_cmd_t *)calloc(1, sizeof(iso15_raw_cmd_t) + approxlen);
     if (packet == NULL) {
         PrintAndLogEx(WARNING, "Failed to allocate memory");
@@ -3253,12 +3626,12 @@ static int CmdHF15Write(const char *Cmd) {
     void *argtable[6 + 4] = {0};
     uint8_t arglen = arg_add_default(argtable);
     argtable[arglen++] = arg_int1("b", "blk", "<dec>", "page number (0-255)");
-    argtable[arglen++] = arg_str1("d", "data", "<hex>", "data, 4 bytes");
+    argtable[arglen++] = arg_str1("d", "data", "<hex>", "data, 4 or 8 bytes");
     argtable[arglen++] = arg_lit0("v", "verbose", "verbose output");
     argtable[arglen++] = arg_param_end;
     CLIExecWithReturn(ctx, Cmd, argtable, false);
 
-    uint8_t uid[ISO15693_UID_LENGTH];
+    uint8_t uid[ISO15693_UID_LENGTH] = {0};
     int uidlen = 0;
     CLIGetHexWithReturn(ctx, 1, uid, &uidlen);
     bool uid_set = (uidlen == ISO15693_UID_LENGTH) ? true : false;
@@ -3277,8 +3650,18 @@ static int CmdHF15Write(const char *Cmd) {
     CLIParserFree(ctx);
 
     // sanity checks
+    if ((blockno < 0) || (blockno > 255)) {
+        PrintAndLogEx(WARNING, "Page number must be 0-255, got ( " _RED_("%d") " )", blockno);
+        return PM3_EINVARG;
+    }
+
     if ((scan + unaddressed + uid_set) > 1) {
         PrintAndLogEx(WARNING, "Select only one option /scan/unaddress/uid");
+        return PM3_EINVARG;
+    }
+
+    if (uidlen != 0 && uidlen != ISO15693_UID_LENGTH) {
+        PrintAndLogEx(WARNING, "UID must include 8 hex bytes, got ( " _RED_("%i") " )", uidlen);
         return PM3_EINVARG;
     }
 
@@ -3340,7 +3723,7 @@ static int CmdHF15Restore(const char *Cmd) {
     argtable[arglen++] = arg_param_end;
     CLIExecWithReturn(ctx, Cmd, argtable, true);
 
-    uint8_t uid[ISO15693_UID_LENGTH];
+    uint8_t uid[ISO15693_UID_LENGTH] = {0};
     int uidlen = 0;
     CLIGetHexWithReturn(ctx, 1, uid, &uidlen);
 
@@ -3369,8 +3752,7 @@ static int CmdHF15Restore(const char *Cmd) {
     }
 
     // default fallback to scan for tag.
-    // overriding unaddress parameter :)
-    if (uidlen != ISO15693_UID_LENGTH) {
+    if (uidlen != ISO15693_UID_LENGTH && !unaddressed) {
         scan = true;
     }
 
@@ -3455,7 +3837,7 @@ static int CmdHF15Restore(const char *Cmd) {
 
         for (tried = 0; tried < retries; tried++) {
 
-            retval = hf_15_write_blk(&pm3flags, flags, uid, fast, i, data, tag->bytesPerPage);
+            retval = hf_15_write_blk(&pm3flags, flags, ((unaddressed) ? NULL : uid), fast, i, data, tag->bytesPerPage);
 
             if (retval == PM3_SUCCESS) {
                 PrintAndLogEx(INPLACE, "blk %3d", i);
@@ -3795,7 +4177,7 @@ static int CmdHF15SlixEASDisable(const char *Cmd) {
                      );
         payload.usepwd = true;
     } else {
-        PrintAndLogEx(INFO, "Trying to enable EAS mode without using a password");
+        PrintAndLogEx(INFO, "Trying to disable EAS mode without using a password");
         payload.usepwd = false;
     }
 
@@ -3849,7 +4231,12 @@ static int CmdHF15SlixDisable(const char *Cmd) {
     CLIGetHexWithReturn(ctx, 1, payload.pwd, &pwdlen);
     CLIParserFree(ctx);
 
-    PrintAndLogEx(INFO, "Trying to disabling privacy mode using password " _GREEN_("%s")
+    if (pwdlen != 4) {
+        PrintAndLogEx(WARNING, "password must be 4 hex bytes");
+        return PM3_ESOFT;
+    }
+
+    PrintAndLogEx(INFO, "Trying to disable privacy mode using password " _GREEN_("%s")
                   , sprint_hex_inrow(payload.pwd, sizeof(payload.pwd))
                  );
 
@@ -3898,6 +4285,11 @@ static int CmdHF15SlixEnable(const char *Cmd) {
     int pwdlen = 0;
     CLIGetHexWithReturn(ctx, 1, payload.pwd, &pwdlen);
     CLIParserFree(ctx);
+
+    if (pwdlen != 4) {
+        PrintAndLogEx(WARNING, "password must be 4 hex bytes");
+        return PM3_ESOFT;
+    }
 
     PrintAndLogEx(INFO, "Trying to enable privacy mode using password " _GREEN_("%s")
                   , sprint_hex_inrow(payload.pwd, sizeof(payload.pwd))
@@ -4319,7 +4711,7 @@ static int CmdHF15Wipe(const char *Cmd) {
     argtable[arglen++] = arg_param_end;
     CLIExecWithReturn(ctx, Cmd, argtable, true);
 
-    uint8_t uid[ISO15693_UID_LENGTH];
+    uint8_t uid[ISO15693_UID_LENGTH] = {0};
     int uidlen = 0;
     CLIGetHexWithReturn(ctx, 1, uid, &uidlen);
     bool uid_set = (uidlen == ISO15693_UID_LENGTH) ? true : false;
@@ -4342,6 +4734,12 @@ static int CmdHF15Wipe(const char *Cmd) {
     if (blocksize < 4) {
         PrintAndLogEx(WARNING, "Blocksize too small, using default 4 bytes");
         blocksize = 4;
+    }
+
+    // ISO15693 block size field is 5 bits
+    if (blocksize > 32) {
+        PrintAndLogEx(WARNING, "Blocksize too large, using maximum 32 bytes");
+        blocksize = 32;
     }
 
     // default fallback to scan for tag.
@@ -4371,7 +4769,7 @@ static int CmdHF15Wipe(const char *Cmd) {
     PrintAndLogEx(INFO, "Wiping tag...");
 
     uint16_t flags = arg_get_raw_flag(uidlen, unaddressed, scan, add_option);
-    uint8_t empty[] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint8_t empty[32] = {0};
 
     uint8_t pm3flags = (ISO15_CONNECT | ISO15_READ_RESPONSE | ISO15_LONG_WAIT | ISO15_NO_DISCONNECT);
     if (fast) {
@@ -4391,6 +4789,13 @@ static int CmdHF15Wipe(const char *Cmd) {
                 }
             }
         } else {
+            // 0F / 10: past the last block
+            if (res != PM3_EOUTOFBOUND) {
+                PrintAndLogEx(NORMAL, "");
+                PrintAndLogEx(FAILED, "Wiping block %d ( " _RED_("fail") " )", i);
+                DropField();
+                return res;
+            }
             break;
         }
     }

@@ -24,14 +24,24 @@ static uint16_t wifi_crc16(const uint8_t *d, size_t n, uint16_t crc) {
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
 #endif
 
-int bwm_cmd(uint16_t cmd, const uint8_t *req, uint16_t req_len,
-            uint8_t *resp, uint16_t *resp_len, uint32_t timeout_ms) {
+#define BWM_CMD_PAYLOAD_MAX 256
+#define BWM_READY_PROBE_MS 50
+// Limit link acquisition even when the command has a long timeout.
+#define BWM_READY_MAX_MS 300
 
-    // ---- build HOST_CMD frame ----
-    uint8_t frame[8 + 256];
-    if (req_len > sizeof(frame) - 8) {
-        return PM3_EOVFLOW;
-    }
+static bool s_link_confirmed;
+static uint32_t s_confirmed_request_tick;
+static uint32_t s_confirmed_baud;
+
+static void bwm_confirm_reply(uint32_t sent_at) {
+    s_link_confirmed = true;
+    s_confirmed_request_tick = sent_at;
+    s_confirmed_baud = bwm_uart_get_baud();
+}
+
+static uint32_t bwm_send_command(uint16_t cmd, const uint8_t *req, uint16_t req_len,
+                                 uint8_t *resp, uint16_t capacity) {
+    uint8_t frame[8 + BWM_CMD_PAYLOAD_MAX];
     size_t idx = 0;
     frame[idx++] = BWM_HDR_HOST_CMD_1;
     frame[idx++] = BWM_HDR_HOST_CMD_2;
@@ -52,24 +62,27 @@ int bwm_cmd(uint16_t cmd, const uint8_t *req, uint16_t req_len,
     // already queued before arming, so a late reply to a timed-out command is
     // not taken as this one's.
     bwm_fwd_pump();
-    bool want = (resp != NULL) && (resp_len != NULL);
-    bwm_frame_expect(cmd, want ? resp : NULL, want ? *resp_len : 0);
+    bwm_frame_expect(cmd, resp, capacity);
+    uint32_t sent_at = GetTickCount();
     bwm_uart_write(frame, idx);
+    return sent_at;
+}
 
+static int bwm_wait_reply(uint16_t cmd, uint16_t *resp_len, uint32_t t0, uint32_t timeout_ms) {
     int res = PM3_ETIMEOUT;
-    uint32_t t0 = GetTickCount();
-    while (GetTickCountDelta(t0) <= timeout_ms) {
+    while (GetTickCountDelta(t0) < timeout_ms) {
         bwm_fwd_pump();
         uint16_t rlen = 0;
         int32_t esp_err = 0;
         int8_t st = bwm_frame_expect_poll(&rlen, &esp_err);
         if (st > 0) {
-            if (want) {
+            if (resp_len) {
                 *resp_len = rlen;
             }
             res = PM3_SUCCESS;
             break;
         }
+
         if (st < 0) {
             // Expected in places (e.g. a status query while WiFi is
             // off): only worth seeing when debugging the link.
@@ -79,12 +92,79 @@ int bwm_cmd(uint16_t cmd, const uint8_t *req, uint16_t req_len,
             res = PM3_EFAILED;
             break;
         }
+
         if (bwm_uart_rx_available() == 0) {
             SpinDelay(1);
         }
     }
     bwm_frame_expect_end();
     return res;
+}
+
+static bool bwm_wait_ready(uint32_t start, uint32_t timeout_ms) {
+    const uint32_t budget = MIN(BWM_READY_MAX_MS, timeout_ms / 2);
+    uint32_t now = start;
+    while (now - start < budget && budget - (now - start) > BWM_UART_WAKE_SETTLE_MS) {
+        uint32_t window = MIN(BWM_READY_PROBE_MS, budget - (now - start));
+        uint8_t ready[2];
+        uint16_t len = sizeof(ready);
+        bwm_uart_wake_next();
+        uint32_t sent_at = bwm_send_command(BWM_CMD_GET_SYS_READY_STATUS, NULL, 0, ready, len);
+        if (bwm_wait_reply(BWM_CMD_GET_SYS_READY_STATUS, &len, now, window) == PM3_SUCCESS &&
+                len == 1 && ready[0] == 1) {
+            bwm_confirm_reply(sent_at);
+            return true;
+        }
+        while (GetTickCountDelta(now) < window) {
+            bwm_fwd_pump();
+            SpinDelay(1);
+        }
+        now = GetTickCount();
+    }
+    s_link_confirmed = false;
+    return false;
+}
+
+static int bwm_command(uint16_t cmd, const uint8_t *req, uint16_t req_len,
+                       uint8_t *resp, uint16_t *resp_len, uint32_t timeout_ms, bool *sent) {
+    if (sent) {
+        *sent = false;
+    }
+
+    if (req_len > BWM_CMD_PAYLOAD_MAX) {
+        return PM3_EOVFLOW;
+    }
+
+    uint32_t start = 0;
+    bool need_ready = (s_link_confirmed == false) || (s_confirmed_baud != bwm_uart_get_baud()) ||
+                      (GetTickCountDelta(s_confirmed_request_tick) >= BWM_UART_IDLE_WAKE_MS);
+    if (need_ready) {
+        // UART wake can consume a whole frame. Send only READY until the ESP answers.
+        start = GetTickCount();
+        if (bwm_wait_ready(start, timeout_ms) == false) {
+            return PM3_ETIMEOUT;
+        }
+    }
+
+    bool want = resp && resp_len;
+    uint32_t sent_at = bwm_send_command(cmd, req, req_len, want ? resp : NULL, want ? *resp_len : 0);
+    if (sent) {
+        *sent = true;
+    }
+    int result = bwm_wait_reply(cmd, want ? resp_len : NULL, need_ready ? start : GetTickCount(),
+                                timeout_ms);
+    if ((result == PM3_ETIMEOUT) || (cmd == BWM_CMD_REBOOT)) {
+        s_link_confirmed = false;
+    } else {
+        // A reply proves activity since this request, even if we drained it late.
+        bwm_confirm_reply(sent_at);
+    }
+    return result;
+}
+
+int bwm_cmd(uint16_t cmd, const uint8_t *req, uint16_t req_len,
+            uint8_t *resp, uint16_t *resp_len, uint32_t timeout_ms) {
+    return bwm_command(cmd, req, req_len, resp, resp_len, timeout_ms, NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -524,7 +604,9 @@ int bwm_esp_set_ble_name(const uint8_t *name, uint16_t len) {
     return bwm_cmd(BWM_CMD_SET_BLE_DEVICE_NAME, name, len, NULL, NULL, 3000);
 }
 
-int bwm_esp_ota_begin(uint32_t total_size) {
+static bool s_ota_restart_ble;
+
+int bwm_esp_ota_begin(uint32_t total_size, bool stop_ble) {
     // SILENCE ESP log forwarding for the OTA. With it on, the ESP's background
     // log broadcasts (WiFi/coex/BLE) interleave with the per-chunk acks across
     // the thousands of round-trips; one landing in an ack window drops that
@@ -533,10 +615,11 @@ int bwm_esp_ota_begin(uint32_t total_size) {
     uint8_t off = 0;
     (void)bwm_cmd(BWM_CMD_LOG_FORWARD_ENABLE, &off, 1, NULL, NULL, 500);
 
-    // Stop BLE so NimBLE is not hitting flash (NVS / auto-suspend) while we
-    // erase and program the OTA slot. WiFi stays as-is: tearing it down here
-    // is slow and the USB OTA path does not need it off.
-    (void)bwm_cmd(BWM_CMD_STOP_BLE_SPP, NULL, 0, NULL, NULL, 2000);
+    // Stop background BLE during the flash erase only on a known non-BLE link.
+    if (stop_ble) {
+        s_ota_restart_ble = true;
+        (void)bwm_cmd(BWM_CMD_STOP_BLE_SPP, NULL, 0, NULL, NULL, 2000);
+    }
 
     // Do NOT retune the UART here. Version already proved the current baud
     // works; dropping 921600 -> 460800/460000 can leave the ESP on one rate
@@ -558,20 +641,25 @@ int bwm_esp_ota_write(const uint8_t *data, uint16_t len) {
     return bwm_cmd(BWM_CMD_OTA_WRITE, data, len, NULL, NULL, BWM_OTA_WRITE_TIMEOUT_MS);
 }
 
-int bwm_esp_ota_end(void) {
-    int r = bwm_cmd(BWM_CMD_OTA_END, NULL, 0, NULL, NULL, 20000);
+static void bwm_esp_ota_restore(void) {
     uint8_t on = 1;
     (void)bwm_cmd(BWM_CMD_LOG_FORWARD_ENABLE, &on, 1, NULL, NULL, 500);
-    (void)bwm_cmd(BWM_CMD_START_BLE_SPP, NULL, 0, NULL, NULL, 2000);
+    if (s_ota_restart_ble &&
+            bwm_cmd(BWM_CMD_START_BLE_SPP, NULL, 0, NULL, NULL, 2000) == PM3_SUCCESS) {
+        s_ota_restart_ble = false;
+    }
+}
+
+int bwm_esp_ota_end(void) {
+    int r = bwm_cmd(BWM_CMD_OTA_END, NULL, 0, NULL, NULL, 20000);
+    bwm_esp_ota_restore();
     return r;
 }
 
 int bwm_esp_ota_abort(void) {
     // Restore logs + BLE. Leave the UART baud alone (see begin). The ESP's
     // incomplete OTA state is discarded by the next BEGIN.
-    uint8_t on = 1;
-    (void)bwm_cmd(BWM_CMD_LOG_FORWARD_ENABLE, &on, 1, NULL, NULL, 500);
-    (void)bwm_cmd(BWM_CMD_START_BLE_SPP, NULL, 0, NULL, NULL, 2000);
+    bwm_esp_ota_restore();
     return PM3_SUCCESS;
 }
 
@@ -579,6 +667,7 @@ int bwm_esp_reboot(void) {
     // The ESP acks then calls esp_restart() - the ack itself may or may not
     // make it back before the UART goes away, so treat a timeout here as a
     // benign race, not a failure: the reboot was still requested.
-    int r = bwm_cmd(BWM_CMD_REBOOT, NULL, 0, NULL, NULL, 3000);
-    return (r == PM3_ETIMEOUT) ? PM3_SUCCESS : r;
+    bool sent;
+    int r = bwm_command(BWM_CMD_REBOOT, NULL, 0, NULL, NULL, 3000, &sent);
+    return (sent && r == PM3_ETIMEOUT) ? PM3_SUCCESS : r;
 }

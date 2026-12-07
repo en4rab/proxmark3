@@ -29,6 +29,10 @@
 #endif
 #ifdef WITH_CEP
 #include "pm5_cep.h"
+#include "pm5_cep_logic.h"
+#endif
+#ifdef WITH_USB_HOST
+#include "pm5_cep_usb_host.h"
 #endif
 #include "pm3_cmd.h"
 #include "proxmark3_arm.h"
@@ -39,6 +43,7 @@
 #include "fpga_apis.h"
 #include "rssi_apis.h"
 #include "rgb_apis.h"
+#include "ant_apis.h"
 #include "gpio_apis.h"    // gpio_vusb_setup / Gpio_VUSB_Read (USB-present detection)
 #include "string.h"
 #include "printf.h"
@@ -51,6 +56,7 @@
 #include "iso14443b.h"
 #include "iso15693.h"
 #include "thinfilm.h"
+#include "topazsim.h"
 #include "felica.h"
 #include "felicasim.h"
 #include "hitag2.h"
@@ -68,6 +74,7 @@
 #include "epa.h"
 #include "hfsnoop.h"
 #include "lfops.h"
+#include "nedap.h"
 #include "lfsampling.h"
 #include "lfzx.h"
 #include "mifarecmd.h"
@@ -90,12 +97,20 @@
 #include "sam_mfc.h"
 #include "sam_sc.h"
 #include "cmac_calc.h"
-#include "i2c.h"
+#include "smartcard.h"
+#include "i2c_apis.h"
 #include "bwm_charger.h"   // BWM charger / fuel-gauge + low-batt warning (WITH_BWM_*)
 #include "buzzer.h"        // PM5 mainboard buzzer API
 #include "rgb_indicator.h" // PM5 antenna-RGB power/battery indicator (WITH_PM5_PWR_LED)
 #include "pm5_power.h"     // PM5 power-save idle (clock scaling + WFI)
+#ifdef WITH_ICSD
+#include "pm5_usb_host_cdc.h" // PM5 USB host CDC (ICSD) driver
+#endif
 
+
+#ifdef WITH_BWM_FORWARD
+static bool s_bwm_ota_reboot_pending;
+#endif
 
 #ifdef WITH_PM5_AUTOOFF
 // Automatic power-off, through the same latch release as the long-press shutdown
@@ -287,7 +302,10 @@ static void pm5_autooff_sprint(char *dst) {
 #endif
 
 #ifdef WITH_SMARTCARD
-#include "i2c.h"
+#include "smartcard.h"
+#ifndef PM5
+#include "smartcard_hw_rdv4.h"
+#endif
 #endif
 
 #ifdef WITH_FPC_USART
@@ -394,6 +412,12 @@ static void MeasureAntennaTuning(void) {
     FpgaWriteConfWord(FPGA_MAJOR_MODE_LF_READER | FPGA_LF_ADC_READER_FIELD);
     SpinDelay(50);
 
+#ifdef PM5
+    // sweep on the 125k tank only, so the curve, peak and Q describe it
+    FpgaSendCommand(FPGA_CMD_SET_DIVISOR, LF_DIVISOR_125);
+    ant_lf_hold(true);
+#endif
+
     for (uint8_t i = 255; i >= 19; i--) {
         WDT_HIT();
         FpgaSendCommand(FPGA_CMD_SET_DIVISOR, i);
@@ -416,6 +440,21 @@ static void MeasureAntennaTuning(void) {
             peak = payload.results[i];
         }
     }
+
+#ifdef PM5
+    ant_lf_hold(false);
+
+    // spot readings on their own tank
+    FpgaSendCommand(FPGA_CMD_SET_DIVISOR, LF_DIVISOR_134);
+    SpinDelay(20);
+    payload.v_lf134 = AdcRssiAvgToMilliVolt(ADC_RSSI_CH_LF);
+
+    FpgaSendCommand(FPGA_CMD_SET_DIVISOR, sc->divisor);
+    SpinDelay(20);
+    payload.v_lfconf = AdcRssiAvgToMilliVolt(ADC_RSSI_CH_LF);
+
+    FpgaSendCommand(FPGA_CMD_SET_DIVISOR, LF_DIVISOR_125);
+#endif
 
     LED_A_ON();
     // Let the FPGA drive the high-frequency antenna around 13.56 MHz.
@@ -586,9 +625,9 @@ static void __attribute__((noinline)) SendVersion(void) {
 #else
     uint32_t fpga_usercode;
     if (Fpga_get_usercode(&fpga_usercode)) {
-        sprintf(temp, "\n [ "_YELLOW_("FPGA")" ] \n Usercode... 0x%08X", (unsigned int)fpga_usercode);
+        sprintf(temp, "\n [ "_YELLOW_("FPGA")" ] \n  Usercode... 0x%08X", (unsigned int)fpga_usercode);
     } else {
-        sprintf(temp, "\n [ "_YELLOW_("FPGA")" ] \n Usercode... unknown");
+        sprintf(temp, "\n [ "_YELLOW_("FPGA")" ] \n  Usercode... unknown");
     }
     strncat(VersionString, temp, sizeof(VersionString) - strlen(VersionString) - 1);
 #endif
@@ -669,25 +708,24 @@ static void print_debug_level(void) {
     Dbprintf("  Debug log level..... %d ( " _YELLOW_("%s")" )", g_dbglevel, dbglvlstr);
 }
 
-// measure the Connection Speed by sending SpeedTestBufferSize bytes to client and measuring the elapsed time.
+// measure the Connection Speed by sending NG reply frames to client and measuring the elapsed time.
 // Note: this mimics GetFromBigbuf(), i.e. we have the overhead of the PacketCommandNG structure included.
 static void printConnSpeed(uint32_t wait) {
     DbpString(_CYAN_("Transfer Speed"));
     Dbprintf("  Sending packets to client...");
 
     uint8_t *test_data = BigBuf_get_addr();
+    const uint16_t payload_len = reply_ng_max_data_size();
     uint32_t start_time = GetTickCount();
     uint32_t delta_time = 0;
-    uint32_t bytes_transferred = 0;
     uint32_t frames_sent = 0;
 
     LED_B_ON();
 
     while (delta_time < wait) {
-        uint16_t st_len = reply_ng_max_data_size();
-        reply_ng(CMD_DOWNLOADED_BIGBUF, PM3_SUCCESS, test_data, st_len);
-        bytes_transferred += st_len;
-        frames_sent++;
+        if (reply_ng(CMD_DOWNLOADED_BIGBUF, PM3_SUCCESS, test_data, payload_len) == PM3_SUCCESS) {
+            frames_sent++;
+        }
         delta_time = GetTickCountDelta(start_time);
     }
     LED_B_OFF();
@@ -696,14 +734,21 @@ static void printConnSpeed(uint32_t wait) {
     // that is ceil(wire_len / 64) bulk packets, and the packet rate is what the link
     // caps - so frames/s and this length are what explain a bytes/s result, not the
     // byte count on its own.
-    uint32_t wire_len = sizeof(PacketResponseNGPreamble) + PM3_CMD_DATA_SIZE + sizeof(PacketResponseNGPostamble);
+    uint32_t wire_len = sizeof(PacketResponseNGPreamble) + payload_len + sizeof(PacketResponseNGPostamble);
+    uint32_t bytes_transferred = frames_sent * payload_len;
 
-    Dbprintf("  Time elapsed................... %dms", delta_time);
-    Dbprintf("  Bytes transferred.............. %d", bytes_transferred);
-    Dbprintf("  Frames sent.................... %d ( %d bytes )", frames_sent, wire_len);
+    Dbprintf("  Time elapsed................... %ums", delta_time);
+    Dbprintf("  Bytes transferred.............. %u", bytes_transferred);
+    Dbprintf("  Frames sent.................... %u ( %u bytes )", frames_sent, wire_len);
     if (delta_time) {
         char rate[SPRINT_BYTES_LEN];
-        Dbprintf("  Transfer Speed PM3 -> Client... " _YELLOW_("%s/s"), sprint_bytes(rate, (uint32_t)(1000 * (uint64_t)bytes_transferred / delta_time)));
+        const char *target = "Client...";
+#ifdef WITH_BWM_FORWARD
+        if (g_reply_via_fpc) {
+            target = "BWM......";
+        }
+#endif
+        Dbprintf("  Transfer Speed PM3 -> %s " _YELLOW_("%s/s"), target, sprint_bytes(rate, (uint32_t)(1000 * (uint64_t)bytes_transferred / delta_time)));
         Dbprintf("  Frame rate..................... " _YELLOW_("%llu") " frames/s", 1000 * (uint64_t)frames_sent / delta_time);
     }
 }
@@ -718,7 +763,7 @@ static void SendStatus(uint32_t wait) {
     Flashmem_print_status();
 #endif
 #ifdef WITH_SMARTCARD
-    I2C_print_status();
+    SmartCard_PrintStatus();
 #endif
 #ifdef WITH_LF
     printLFConfig();      // LF Sampling config
@@ -835,6 +880,22 @@ static void SendStatus(uint32_t wait) {
         DbpString("  Flipper............. " _GREEN_("attached"));
     } else {
         DbpString("  Flipper............. " _YELLOW_("not attached"));
+    }
+#endif
+#ifdef WITH_USB_HOST
+    // the device on the CEP port that the PM5 powers
+    const char *usb_name = cep_usb_host_product();
+    if (cep_usb_host_ready()) {
+        Dbprintf("  USB device.......... " _GREEN_("%04x:%04x") "%s%s",
+                 cep_usb_host_vid(), cep_usb_host_pid(), usb_name[0] ? " " : "", usb_name);
+    } else if (cep_usb_host_failed()) {
+        Dbprintf("  USB device.......... %04x:%04x%s%s " _RED_("not usable") " ( %s )",
+                 cep_usb_host_vid(), cep_usb_host_pid(), usb_name[0] ? " " : "", usb_name,
+                 cep_usb_host_failure());
+    } else if (cep_usb_host_connected()) {
+        DbpString("  USB device.......... " _YELLOW_("enumerating"));
+    } else {
+        DbpString("  USB device.......... " _YELLOW_("none"));
     }
 #endif
 #ifdef PM5
@@ -1007,7 +1068,7 @@ static void SendCapabilities(void) {
     // command then said it was not available in this mode.
     capabilities.hw_available_smartcard = false;
     for (uint8_t i = 0; i < 3; i++) {
-        if (I2C_get_version(&maj, &min) == PM3_SUCCESS) {
+        if (SmartCard_GetModuleInfo(&maj, &min, NULL) == PM3_SUCCESS) {
             capabilities.hw_available_smartcard = true;
             break;
         }
@@ -1344,7 +1405,7 @@ static bool QCTestPM5(uint8_t *failed_item, uint32_t timeout_ms) {
     StartTicks();
     I2C_init(true);
 
-    uint8_t addr_ant = 0x51; // TODO DXL define move to header?
+    uint8_t addr_ant = PM5_ANT_I2C_ADDR;
     uint8_t addr_rgb = 0x48;
     uint8_t data_u8 = 0;
     bool isok = false;
@@ -1352,7 +1413,7 @@ static bool QCTestPM5(uint8_t *failed_item, uint32_t timeout_ms) {
     bool data_u8_valid = false;
 
     // 读取天线当前MAP配置，如果读取不到，则认为天线的控制芯片可能有问题
-    isok = I2C_BufferReadRaw(&data_u8, 1, 0x02, addr_ant << 1);
+    isok = I2C_BufferRead(&data_u8, 1, PM5_ANT_REG_MAP, addr_ant << 1) > 0;
     if (!isok) {
         *failed_item = 0;
         result = false;
@@ -1360,8 +1421,11 @@ static bool QCTestPM5(uint8_t *failed_item, uint32_t timeout_ms) {
     }
     data_u8_valid = true;
     // 重新写入天线的MAP配置，去开灯
-    data_u8 |= 0x06; // 0000 0110 // 125 134 250 375 500 HFLED LFLED Q
-    isok = I2C_BufferWrite(&data_u8, 1, 0x02, addr_ant << 1);
+    data_u8 |= (PM5_ANT_MAP_HF_LED | PM5_ANT_MAP_LF_LED); // 0000 0110 // 125 134 250 375 500 HFLED LFLED Q
+    isok = I2C_BufferWrite(&data_u8, 1, PM5_ANT_REG_MAP, addr_ant << 1);
+    if (isok) {
+        ant_map_sync(data_u8);
+    }
 
     // 开启RGB灯自动闪烁
     uint8_t buf_rgb[3] = {0, 0, 128};
@@ -1476,8 +1540,10 @@ out:
     RgbLedSet(0, 0, 0);
     I2C_WriteByte(0, 0x06, addr_rgb << 1);
     if (data_u8_valid) {
-        data_u8 &= ~0x06;
-        I2C_BufferWrite(&data_u8, 1, 0x02, addr_ant << 1);
+        data_u8 &= ~(PM5_ANT_MAP_HF_LED | PM5_ANT_MAP_LF_LED);
+        if (I2C_BufferWrite(&data_u8, 1, PM5_ANT_REG_MAP, addr_ant << 1)) {
+            ant_map_sync(data_u8);
+        }
     }
     return result;
 }
@@ -1682,6 +1748,14 @@ static void PacketReceived(PacketCommandNG *packet) {
                 uint32_t bits = SampleLF(payload->verbose, payload->samples, true, payload->cotag);
                 reply_ng(CMD_LF_ACQ_RAW_ADC, PM3_SUCCESS, (uint8_t *)&bits, sizeof(bits));
             }
+            break;
+        }
+        case CMD_LF_NEDAP_AUTH: {
+            if (packet->length != sizeof(lf_nedap_auth_t)) {
+                reply_ng(CMD_LF_NEDAP_AUTH, PM3_EINVARG, NULL, 0);
+                break;
+            }
+            NedapAuth((const lf_nedap_auth_t *)packet->data.asBytes);
             break;
         }
         case CMD_LF_MOD_THEN_ACQ_RAW_ADC: {
@@ -2301,8 +2375,8 @@ static void PacketReceived(PacketCommandNG *packet) {
             // Resetting the bitstream also frees the BigBuf memory, so we do this here to prevent
             // an inconvenient reset in the future by Iso15693InitTag
             FpgaDownloadAndGo(FPGA_BITSTREAM_HF_15);
-            BigBuf_Clear_EM();
-            reply_ng(CMD_HF_ISO15693_EML_CLEAR, PM3_SUCCESS, NULL, 0);
+            int res = BigBuf_Clear_EM();
+            reply_ng(CMD_HF_ISO15693_EML_CLEAR, res, NULL, 0);
             break;
         }
         case CMD_HF_ISO15693_EML_SETMEM: {
@@ -2320,7 +2394,13 @@ static void PacketReceived(PacketCommandNG *packet) {
                 uint8_t data[];
             } PACKED;
             struct p *payload = (struct p *) packet->data.asBytes;
-            emlSet(payload->data, payload->offset, payload->count);
+            // the data the packet holds
+            if (packet->length < sizeof(struct p) || payload->count > packet->length - sizeof(struct p)) {
+                reply_ng(CMD_HF_ISO15693_EML_SETMEM, PM3_EINVARG, NULL, 0);
+                break;
+            }
+            int res = emlSet(payload->data, payload->offset, payload->count);
+            reply_ng(CMD_HF_ISO15693_EML_SETMEM, res, NULL, 0);
             break;
         }
         case CMD_HF_ISO15693_EML_GETMEM: {
@@ -2342,9 +2422,13 @@ static void PacketReceived(PacketCommandNG *packet) {
                 reply_ng(CMD_HF_ISO15693_EML_GETMEM, PM3_EMALLOC, NULL, 0);
                 return;
             }
-            emlGet(buf, payload->offset, payload->length);
+            int res = emlGet(buf, payload->offset, payload->length);
             LED_B_ON();
-            reply_ng(CMD_HF_ISO15693_EML_GETMEM, PM3_SUCCESS, buf, payload->length);
+            if (res == PM3_SUCCESS) {
+                reply_ng(CMD_HF_ISO15693_EML_GETMEM, PM3_SUCCESS, buf, payload->length);
+            } else {
+                reply_ng(CMD_HF_ISO15693_EML_GETMEM, res, NULL, 0);
+            }
             LED_B_OFF();
             BigBuf_free_keep_EM();
             break;
@@ -2526,7 +2610,14 @@ static void PacketReceived(PacketCommandNG *packet) {
             break;
         }
         case CMD_HF_ISO14443B_SIMULATE: {
-            SimulateIso14443bTag(packet->data.asBytes);
+            // PUPI, then an optional flags byte
+            uint8_t flags = (packet->length > 4) ? packet->data.asBytes[4] : 0;
+            SimulateIso14443bTag(packet->data.asBytes, flags);
+            break;
+        }
+        case CMD_HF_ISO14443B_SIM_APDU:
+        case CMD_HF_ISO14443B_SIM_APDU_PART: {
+            // late answer after the sim ended
             break;
         }
         case CMD_HF_ISO14443B_COMMAND: {
@@ -2568,21 +2659,12 @@ static void PacketReceived(PacketCommandNG *packet) {
             felicasim_standard(packet);
             break;
         }
-        case CMD_HF_FELICALITE_SIMULATE: {
-            struct p {
-                uint8_t uid[8];
-            } PACKED;
-            struct p *payload = (struct p *) packet->data.asBytes;
-            felica_sim_lite(payload->uid);
-            break;
-        }
         case CMD_HF_FELICA_SNIFF: {
             struct p {
                 uint32_t samples;
-                uint32_t triggers;
             } PACKED;
             struct p *payload = (struct p *) packet->data.asBytes;
-            felica_sniff(payload->samples, payload->triggers);
+            felica_sniff(payload->samples);
             break;
         }
         case CMD_HF_FELICALITE_DUMP: {
@@ -2683,12 +2765,18 @@ static void PacketReceived(PacketCommandNG *packet) {
                 bool ulauth_1a2_mirror;
             } PACKED;
             struct p *payload = (struct p *) packet->data.asBytes;
+            // the ATS length is its TL byte
+            size_t ats_len = MIN(payload->rats[0], sizeof(payload->rats));
             SimulateIso14443aTagEx(payload->tagtype, payload->flags, payload->uid,
-                                   payload->exitAfter, payload->rats, sizeof(payload->rats),
+                                   payload->exitAfter, payload->rats, ats_len,
                                    payload->ulauth_1a1, payload->ulauth_1a1_len,
                                    payload->ulauth_1a2, payload->ulauth_1a2_len,
                                    payload->ulauth_1a2_mirror
                                   );  // ## Simulate iso14443a tag - pass tag type & UID
+            break;
+        }
+        case CMD_HF_ISO14443A_SIM_APDU: {
+            // late answer after the sim ended
             break;
         }
         case CMD_HF_ISO14443A_SIM_AID: {
@@ -2715,6 +2803,14 @@ static void PacketReceived(PacketCommandNG *packet) {
         }
         case CMD_HF_HIDCONFIG_SIM: {
             SimulateHIDConfigCard((const hid_sim_payload_t *) packet->data.asBytes);
+            break;
+        }
+        case CMD_HF_TOPAZ_SIMULATE: {
+            if (packet->length < sizeof(topaz_sim_t)) {
+                reply_ng(CMD_HF_TOPAZ_SIMULATE, PM3_EINVARG, NULL, 0);
+                break;
+            }
+            SimulateTopazTag((const topaz_sim_t *) packet->data.asBytes);
             break;
         }
         case CMD_HF_ISO14443A_ANTIFUZZ: {
@@ -3259,7 +3355,13 @@ static void PacketReceived(PacketCommandNG *packet) {
                 uint8_t data[];
             } PACKED;
             struct p *payload = (struct p *) packet->data.asBytes;
-            emlSet(payload->data, payload->offset, payload->len);
+            // the data the packet holds
+            if (packet->length < sizeof(struct p) || payload->len > packet->length - sizeof(struct p)) {
+                reply_ng(CMD_HF_ICLASS_EML_MEMSET, PM3_EINVARG, NULL, 0);
+                break;
+            }
+            int res = emlSet(payload->data, payload->offset, payload->len);
+            reply_ng(CMD_HF_ICLASS_EML_MEMSET, res, NULL, 0);
             break;
         }
         case CMD_HF_ICLASS_WRITEBL: {
@@ -3312,11 +3414,11 @@ static void PacketReceived(PacketCommandNG *packet) {
             } PACKED;
             struct p *payload = (struct p *) packet->data.asBytes;
 
-            uint16_t len = 0;
+            uint32_t len = 0;
             int res = HfSniff(payload->samplesToSkip, payload->triggersToSkip, &len, payload->skipMode, payload->skipRatio);
 
             struct {
-                uint16_t len;
+                uint32_t len;
             } PACKED retval;
             retval.len = len;
             reply_ng(CMD_HF_SNIFF, res, (uint8_t *)&retval, sizeof(retval));
@@ -3333,7 +3435,7 @@ static void PacketReceived(PacketCommandNG *packet) {
 
 #ifdef WITH_SMARTCARD
         case CMD_SMART_ATR: {
-            SmartCardAtr();
+            SmartCardATR();
             break;
         }
         case CMD_SMART_PPS: {
@@ -3384,6 +3486,7 @@ static void PacketReceived(PacketCommandNG *packet) {
             break;
         }
         case CMD_SMART_UPGRADE: {
+#ifndef PM5
             struct p {
                 uint16_t fw_size;
                 uint16_t crc;
@@ -3398,10 +3501,15 @@ static void PacketReceived(PacketCommandNG *packet) {
                 Dbprintf("CRC Failed, 0x[%04x] != 0x[%02x%02x]", payload->crc, a, b);
                 reply_ng(CMD_SMART_UPGRADE, PM3_ESOFT, NULL, 0);
             } else {
-                SmartCardUpgrade(payload->fw_size);
+                SmartCardAdapterUpgrade(payload->fw_size);
             }
             fwdata = NULL;
             break;
+#else
+            // Only the RDV4 adapter has firmware to replace over the link.
+            reply_ng(CMD_SMART_UPGRADE, PM3_EDEVNOTSUPP, NULL, 0);
+            break;
+#endif
         }
 
         case CMD_HF_SAM_PICOPASS: {
@@ -3877,15 +3985,18 @@ static void PacketReceived(PacketCommandNG *packet) {
         }
         case CMD_SPIFFS_STAT: {
             LED_B_ON();
-            uint8_t filename[32];
-            uint8_t *pfilename = packet->data.asBytes;
-            memcpy(filename, pfilename, SPIFFS_OBJ_NAME_LEN);
+
+            // the client's name field is not required to be terminated, keep room
+            // for the terminator
+            char filename[SPIFFS_OBJ_NAME_LEN] = {0};
+            uint16_t fnlen = MIN(packet->length, (uint16_t)(SPIFFS_OBJ_NAME_LEN - 1));
+            memcpy(filename, packet->data.asBytes, fnlen);
             if (g_dbglevel >= DBG_DEBUG) {
                 Dbprintf("Filename received for spiffs STAT : %s", filename);
             }
 
             int changed = rdv40_spiffs_lazy_mount();
-            uint32_t size = size_in_spiffs((char *)filename);
+            uint32_t size = size_in_spiffs(filename);
             if (changed) {
                 rdv40_spiffs_lazy_unmount();
             }
@@ -3901,14 +4012,30 @@ static void PacketReceived(PacketCommandNG *packet) {
                 uint8_t len;
                 uint8_t fn[32];
             } PACKED;
-            struct p *payload = (struct p *) packet->data.asBytes;
 
-            if (g_dbglevel >= DBG_DEBUG) {
-                Dbprintf("Filename received for spiffs REMOVE : %s", payload->fn);
+            if (packet->length < sizeof(struct p)) {
+                reply_ng(CMD_SPIFFS_REMOVE, PM3_EINVARG, NULL, 0);
+                LED_B_OFF();
+                break;
             }
 
-            rdv40_spiffs_remove((char *)payload->fn, RDV40_SPIFFS_SAFETY_SAFE);
-            reply_ng(CMD_SPIFFS_REMOVE, PM3_SUCCESS, NULL, 0);
+            const struct p *payload = (const struct p *) packet->data.asBytes;
+
+            // the name field is not required to be terminated, bound it by the
+            // length the client sent
+            char filename[SPIFFS_OBJ_NAME_LEN] = {0};
+            memcpy(filename, payload->fn, MIN(payload->len, (uint8_t)(SPIFFS_OBJ_NAME_LEN - 1)));
+
+            if (g_dbglevel >= DBG_DEBUG) {
+                Dbprintf("Filename received for spiffs REMOVE : %s", filename);
+            }
+
+            rdv40_spiffs_remove(filename, RDV40_SPIFFS_SAFETY_SAFE);
+
+            // tell the client whether the file is really gone.  The SPIFFS errno
+            // rides along so it can name the reason, ie: -10002 no such file
+            int32_t res = rdv40_spiffs_op_status();
+            reply_ng(CMD_SPIFFS_REMOVE, (res == SPIFFS_OK) ? PM3_SUCCESS : PM3_EFLASH, (uint8_t *)&res, sizeof(res));
             LED_B_OFF();
             break;
         }
@@ -3920,15 +4047,31 @@ static void PacketReceived(PacketCommandNG *packet) {
                 uint8_t dlen;
                 uint8_t dest[32];
             } PACKED;
-            struct p *payload = (struct p *) packet->data.asBytes;
+
+            if (packet->length < sizeof(struct p)) {
+                reply_ng(CMD_SPIFFS_RENAME, PM3_EINVARG, NULL, 0);
+                LED_B_OFF();
+                break;
+            }
+
+            const struct p *payload = (const struct p *) packet->data.asBytes;
+
+            // neither name field is required to be terminated
+            char src[SPIFFS_OBJ_NAME_LEN] = {0};
+            char dest[SPIFFS_OBJ_NAME_LEN] = {0};
+            memcpy(src, payload->src, MIN(payload->slen, (uint8_t)(SPIFFS_OBJ_NAME_LEN - 1)));
+            memcpy(dest, payload->dest, MIN(payload->dlen, (uint8_t)(SPIFFS_OBJ_NAME_LEN - 1)));
 
             if (g_dbglevel >= DBG_DEBUG) {
                 Dbprintf("SPIFFS RENAME");
-                Dbprintf("Source........ %s", payload->src);
-                Dbprintf("Destination... %s", payload->dest);
+                Dbprintf("Source........ %s", src);
+                Dbprintf("Destination... %s", dest);
             }
-            rdv40_spiffs_rename((char *)payload->src, (char *)payload->dest, RDV40_SPIFFS_SAFETY_SAFE);
-            reply_ng(CMD_SPIFFS_RENAME, PM3_SUCCESS, NULL, 0);
+
+            rdv40_spiffs_rename(src, dest, RDV40_SPIFFS_SAFETY_SAFE);
+
+            int32_t res = rdv40_spiffs_op_status();
+            reply_ng(CMD_SPIFFS_RENAME, (res == SPIFFS_OK) ? PM3_SUCCESS : PM3_EFLASH, (uint8_t *)&res, sizeof(res));
             LED_B_OFF();
             break;
         }
@@ -3940,16 +4083,32 @@ static void PacketReceived(PacketCommandNG *packet) {
                 uint8_t dlen;
                 uint8_t dest[32];
             } PACKED;
-            struct p *payload = (struct p *) packet->data.asBytes;
+
+            if (packet->length < sizeof(struct p)) {
+                reply_ng(CMD_SPIFFS_COPY, PM3_EINVARG, NULL, 0);
+                LED_B_OFF();
+                break;
+            }
+
+            const struct p *payload = (const struct p *) packet->data.asBytes;
+
+            // neither name field is required to be terminated
+            char src[SPIFFS_OBJ_NAME_LEN] = {0};
+            char dest[SPIFFS_OBJ_NAME_LEN] = {0};
+            memcpy(src, payload->src, MIN(payload->slen, (uint8_t)(SPIFFS_OBJ_NAME_LEN - 1)));
+            memcpy(dest, payload->dest, MIN(payload->dlen, (uint8_t)(SPIFFS_OBJ_NAME_LEN - 1)));
 
             if (g_dbglevel >= DBG_DEBUG) {
                 Dbprintf("SPIFFS COPY");
-                Dbprintf("Source........ %s", payload->src);
-                Dbprintf("Destination... %s", payload->dest);
+                Dbprintf("Source........ %s", src);
+                Dbprintf("Destination... %s", dest);
             }
-            rdv40_spiffs_copy((char *)payload->src, (char *)payload->dest, RDV40_SPIFFS_SAFETY_SAFE);
+
+            rdv40_spiffs_copy(src, dest, RDV40_SPIFFS_SAFETY_SAFE);
             BigBuf_free();
-            reply_ng(CMD_SPIFFS_COPY, PM3_SUCCESS, NULL, 0);
+
+            int32_t res = rdv40_spiffs_op_status();
+            reply_ng(CMD_SPIFFS_COPY, (res == SPIFFS_OK) ? PM3_SUCCESS : PM3_EFLASH, (uint8_t *)&res, sizeof(res));
             LED_B_OFF();
             break;
         }
@@ -3984,7 +4143,7 @@ static void PacketReceived(PacketCommandNG *packet) {
 
             // tell the client whether the bytes actually landed.  The SPIFFS errno
             // rides along so it can name the reason, ie: -10001 filesystem full
-            int32_t res = rdv40_spiffs_write_status();
+            int32_t res = rdv40_spiffs_op_status();
             reply_ng(CMD_SPIFFS_WRITE, (res == SPIFFS_OK) ? PM3_SUCCESS : PM3_EFLASH, (uint8_t *)&res, sizeof(res));
             LED_B_OFF();
             break;
@@ -4009,19 +4168,22 @@ static void PacketReceived(PacketCommandNG *packet) {
 
             char *fn = (char *)packet->data.asBytes;
 
+            int changed = rdv40_spiffs_lazy_mount();
             uint32_t size = size_in_spiffs(fn);
-            if (size == 0) {
-                reply_ng(CMD_SPIFFS_ELOAD, PM3_SUCCESS, NULL, 0);
-                LED_B_OFF();
-                break;
+            int status = PM3_SUCCESS;
+            if (size > BigBuf_get_EM_size()) {
+                status = PM3_EOVFLOW;
+            } else if (size > 0) {
+                // a dump smaller than the emulator memory must not leave the tail of a
+                // previous one behind
+                BigBuf_Clear_EM();
+                rdv40_spiffs_read_as_filetype(fn, em, size, RDV40_SPIFFS_SAFETY_NORMAL);
+            } else if (!exists_in_spiffs(fn)) {
+                status = PM3_EFILE;
             }
 
-            // a dump smaller than the emulator memory must not leave the tail of a
-            // previous one behind
-            BigBuf_Clear_EM();
-
-            rdv40_spiffs_read_as_filetype(fn, em, size, RDV40_SPIFFS_SAFETY_SAFE);
-            reply_ng(CMD_SPIFFS_ELOAD, PM3_SUCCESS, NULL, 0);
+            rdv40_spiffs_lazy_mount_rollback(changed);
+            reply_ng(CMD_SPIFFS_ELOAD, status, NULL, 0);
             LED_B_OFF();
             break;
         }
@@ -4283,6 +4445,57 @@ static void PacketReceived(PacketCommandNG *packet) {
             reply_ng(CMD_CEP_STATUS, PM3_SUCCESS, (uint8_t *)&status, sizeof(status));
             break;
         }
+        case CMD_CEP_LOGIC_CTRL: {
+#ifdef WITH_CEP_LOGIC
+            cep_logic_ctrl_t *req = (cep_logic_ctrl_t *)packet->data.asBytes;
+            cep_logic_status_t status = {0};
+            cep_logic_ctrl(req->action, req->skip_idle, &status);
+            reply_ng(CMD_CEP_LOGIC_CTRL, PM3_SUCCESS, (uint8_t *)&status, sizeof(status));
+#else
+            reply_ng(CMD_CEP_LOGIC_CTRL, PM3_ENOTIMPL, NULL, 0);
+#endif
+            break;
+        }
+        case CMD_CEP_LOGIC_FETCH: {
+#ifdef WITH_CEP_LOGIC
+            cep_logic_fetch_req_t *req = (cep_logic_fetch_req_t *)packet->data.asBytes;
+            // static: CEP_LOGIC_FETCH_MAX * sizeof(cep_logic_entry_t) (~3KB) is
+            // too much for PacketReceived's stack; only one fetch in flight at a time.
+            static cep_logic_fetch_resp_t resp;
+            uint32_t count, oldest_valid;
+            resp.returned = cep_logic_fetch(req->offset, resp.entries, CEP_LOGIC_FETCH_MAX,
+                                            &count, &oldest_valid);
+            resp.count = count;
+            resp.oldest_valid = oldest_valid;
+            size_t len = offsetof(cep_logic_fetch_resp_t, entries)
+                         + resp.returned * sizeof(cep_logic_entry_t);
+            reply_ng(CMD_CEP_LOGIC_FETCH, PM3_SUCCESS, (uint8_t *)&resp, len);
+#else
+            reply_ng(CMD_CEP_LOGIC_FETCH, PM3_ENOTIMPL, NULL, 0);
+#endif
+            break;
+        }
+#ifdef PM5
+        case CMD_PM5_RTTTL: {
+            // The packet's RAM payload remains alive throughout blocking playback.
+            rtttl_status_t status = RTTTL_ERROR_SIZE;
+            if (packet->length >= 2U && packet->length <= RTTTL_MAX_TEXT_SIZE + 1U) {
+                status = RTTTL_ERROR_SYNTAX;
+                if (packet->data.asBytes[packet->length - 1U] == 0U) {
+                    status = BuzzerPlayRtttl((const char *)packet->data.asBytes, packet->length - 1U);
+                }
+            }
+            uint8_t parser_status = (uint8_t)status;
+            int8_t command_status = PM3_EINVARG;
+            if (status == RTTTL_OK) {
+                command_status = PM3_SUCCESS;
+            } else if (status == RTTTL_ABORTED) {
+                command_status = PM3_EOPABORTED;
+            }
+            reply_ng(CMD_PM5_RTTTL, command_status, &parser_status, sizeof(parser_status));
+            break;
+        }
+#endif // PM5
         case CMD_PING: {
             reply_ng(CMD_PING, PM3_SUCCESS, packet->data.asBytes, packet->length);
             break;
@@ -4304,6 +4517,9 @@ static void PacketReceived(PacketCommandNG *packet) {
         case CMD_HARDWARE_RESET: {
 #ifdef WITH_BWM_FORWARD
             bwm_fwd_prepare_reset();
+            if (s_bwm_ota_reboot_pending) {
+                (void)bwm_esp_reboot();
+            }
 #endif
             usb_disable();
 
@@ -4373,10 +4589,17 @@ static void PacketReceived(PacketCommandNG *packet) {
             StartTicks();
             I2C_init(true);
 
-            uint8_t addr = 0x51; // TODO DXL define move to header?
-            uint8_t cmd = payload->reg_type == 0 ? 0x01 : 0x02;
+            uint8_t addr = PM5_ANT_I2C_ADDR;
+            uint8_t cmd = payload->reg_type == 0 ? PM5_ANT_REG_IO : PM5_ANT_REG_MAP;
 
             bool isok = I2C_BufferWrite(&payload->data, 1, cmd, addr << 1);
+            if (isok) {
+                if (cmd == PM5_ANT_REG_MAP) {
+                    ant_map_sync(payload->data);
+                } else {
+                    ant_io_written();
+                }
+            }
             reply_ng(CMD_ANT_CONTROL_WRITE, isok ? PM3_SUCCESS : PM3_EFAILED, NULL, 0);
             break;
         }
@@ -4389,11 +4612,14 @@ static void PacketReceived(PacketCommandNG *packet) {
             StartTicks();
             I2C_init(true);
 
-            uint8_t addr = 0x51; // TODO DXL define move to header?
-            uint8_t cmd = payload->reg_type == 0 ? 0x01 : 0x02;
+            uint8_t addr = PM5_ANT_I2C_ADDR;
+            uint8_t cmd = payload->reg_type == 0 ? PM5_ANT_REG_IO : PM5_ANT_REG_MAP;
             uint8_t data;
 
-            bool isok = I2C_BufferReadRaw(&data, 1, cmd, addr << 1);
+            bool isok = I2C_BufferRead(&data, 1, cmd, addr << 1) > 0;
+            if (isok && (cmd == PM5_ANT_REG_MAP)) {
+                ant_map_sync(data);
+            }
             reply_ng(CMD_ANT_CONTROL_READ, isok ? PM3_SUCCESS : PM3_EFAILED, &data, sizeof(data));
             break;
         }
@@ -4403,7 +4629,7 @@ static void PacketReceived(PacketCommandNG *packet) {
 
             uint8_t addr = 0x50; // TODO DXL define move to header?
             uint8_t data[256]; // 24c02: 256byte
-            bool isok = I2C_BufferReadRaw(data, sizeof(data), 0x00, addr << 1);
+            bool isok = I2C_BufferRead(data, sizeof(data), 0x00, addr << 1) > 0;
             reply_ng(CMD_EEPROM_FACTORY_INFO_READ, isok ? PM3_SUCCESS : PM3_EFAILED, data, sizeof(data));
             break;
         }
@@ -4499,7 +4725,6 @@ static void PacketReceived(PacketCommandNG *packet) {
             uint16_t mv = (packet->length >= 2)
                           ? (uint16_t)(packet->data.asBytes[0] | (packet->data.asBytes[1] << 8))
                           : BWM_DEFAULT_VCHG_MV;
-            I2C_init(true);
             uint16_t applied = bwm_charger_set_vchg(mv);
             reply_ng(CMD_PM5_BWM_SET_VCHG, applied ? PM3_SUCCESS : PM3_EFAILED, (uint8_t *)&applied, sizeof(applied));
             break;
@@ -4510,7 +4735,6 @@ static void PacketReceived(PacketCommandNG *packet) {
             uint16_t cap = (packet->length >= 2)
                            ? (uint16_t)(packet->data.asBytes[0] | (packet->data.asBytes[1] << 8))
                            : BWM_DEFAULT_DESIGN_CAP_MAH;
-            I2C_init(true);
             bool ok = bwm_gauge_provision_capacity(cap);
             reply_ng(CMD_PM5_BWM_SET_CAP, ok ? PM3_SUCCESS : PM3_EFAILED, (uint8_t *)&cap, sizeof(cap));
             break;
@@ -4520,7 +4744,6 @@ static void PacketReceived(PacketCommandNG *packet) {
             // Payload: 1 byte, non-zero = enable (default), zero = disable.
             // One-shot: reverts on the charger watchdog timeout (~160 s).
             bool enable = (packet->length >= 1) ? (packet->data.asBytes[0] != 0) : true;
-            I2C_init(true);
             bool ok = bwm_charger_set_charge(enable);
             reply_ng(CMD_PM5_BWM_CHARGE_EN, ok ? PM3_SUCCESS : PM3_EFAILED, NULL, 0);
             break;
@@ -4578,11 +4801,17 @@ static void PacketReceived(PacketCommandNG *packet) {
                     break;
                 }
                 case BWM_OTA_ACTION_BEGIN: {
+                    if (s_bwm_ota_reboot_pending) {
+                        res = PM3_EFAILED;
+                        break;
+                    }
                     uint32_t total_size = 0;
                     if (packet->length >= 5) {
                         memcpy(&total_size, packet->data.asBytes + 1, sizeof(total_size));
                     }
-                    res = bwm_esp_ota_begin(total_size);
+                    // On older modules an untagged BWM request may be from BLE.
+                    bool stop_ble = !g_reply_via_fpc || bwm_fwd_reply_is_wifi();
+                    res = bwm_esp_ota_begin(total_size, stop_ble);
                     break;
                 }
                 case BWM_OTA_ACTION_WRITE:
@@ -4597,14 +4826,9 @@ static void PacketReceived(PacketCommandNG *packet) {
                     }
                     break;
                 case BWM_OTA_ACTION_END:
-                    res = bwm_esp_ota_end();
-                    if (res == PM3_SUCCESS) {
-                        // Finalize succeeded and the new partition is now marked
-                        // bootable; the ESP won't switch to it on its own, so
-                        // kick the reboot here (DEV.md 12.8). Best-effort: don't
-                        // fail the whole OTA over a lost reboot ack.
-                        (void)bwm_esp_reboot();
-                    }
+                    // Keep the reply link up until the client requests a reset.
+                    res = s_bwm_ota_reboot_pending ? PM3_SUCCESS : bwm_esp_ota_end();
+                    s_bwm_ota_reboot_pending = (res == PM3_SUCCESS);
                     break;
                 case BWM_OTA_ACTION_ABORT:
                     res = bwm_esp_ota_abort();
@@ -4819,6 +5043,79 @@ static void PacketReceived(PacketCommandNG *packet) {
             reply_ng(CMD_PM5_POWERSAVE, PM3_SUCCESS, &state, 1);
             break;
         }
+#ifdef WITH_ICSD
+        case CMD_PM5_ICSD_INIT: {
+            // the host starts by itself, this starts again one that an error stopped
+            bool plugged = cep_usb_host_restart();
+            reply_ng(CMD_PM5_ICSD_INIT, plugged ? PM3_SUCCESS : PM3_ENODATA, NULL, 0);
+            break;
+        }
+        case CMD_PM5_ICSD_RAW: {
+            // Forward raw command to pm5_icsd_send_cmd, then read the reply.
+            // static, not on the stack: PacketReceived is already deep in the
+            // call chain on a device with a small stack (see g_dl_chunkbuf)
+            static char payload[256] = {0};
+            static char rx_buf[512] = {0};
+            size_t n = packet->length;
+            if (n >= sizeof(payload)) n = sizeof(payload) - 1;
+            memcpy(payload, packet->data.asBytes, n);
+            payload[n] = '\0';
+            int res = pm5_icsd_send_client_cmd(payload);
+            if (res < 0) {
+                reply_ng(CMD_PM5_ICSD_RAW, PM3_EIO, NULL, 0);
+                break;
+            }
+            int rn = pm5_icsd_read_response(rx_buf, sizeof(rx_buf), 500);
+            if (rn > 0) {
+                reply_ng(CMD_PM5_ICSD_RAW, PM3_SUCCESS, (const uint8_t *)rx_buf, (size_t)rn);
+            } else {
+                reply_ng(CMD_PM5_ICSD_RAW, PM3_SUCCESS, NULL, 0);
+            }
+            break;
+        }
+        case CMD_PM5_ICSD_RD: {
+            // static, not on the stack (see g_dl_chunkbuf)
+            static char rx_buf[512] = {0};
+            // The device only answers RD once it has been sent the command.
+            int n = pm5_icsd_read_card(rx_buf, sizeof(rx_buf));
+            if (n < 0) {
+                reply_ng(CMD_PM5_ICSD_RD, PM3_EIO, NULL, 0);
+                break;
+            }
+            if (n > 0) {
+                reply_ng(CMD_PM5_ICSD_RD, PM3_SUCCESS, (const uint8_t *)rx_buf, (size_t)n);
+            } else {
+                reply_ng(CMD_PM5_ICSD_RD, PM3_SUCCESS, NULL, 0);
+            }
+            break;
+        }
+        case CMD_PM5_ICSD_STATUS: {
+            uint8_t dbg[15];
+            cep_usb_host_get_state(&dbg[0], &dbg[2], &dbg[3], &dbg[4], &dbg[5], &dbg[6]);
+            dbg[1] = pm5_icsd_is_connected() ? 1 : 0;
+            uint32_t irq_count = cep_usb_host_irq_count();
+            dbg[7] = (uint8_t)(irq_count & 0xFF);
+            dbg[8] = (uint8_t)((irq_count >> 8) & 0xFF);
+            dbg[9] = (uint8_t)((irq_count >> 16) & 0xFF);
+            dbg[10] = (uint8_t)((irq_count >> 24) & 0xFF);
+            uint16_t vid = dbg[1] ? cep_usb_host_vid() : 0;
+            uint16_t pid = dbg[1] ? cep_usb_host_pid() : 0;
+            dbg[11] = (uint8_t)(vid & 0xFF);
+            dbg[12] = (uint8_t)(vid >> 8);
+            dbg[13] = (uint8_t)(pid & 0xFF);
+            dbg[14] = (uint8_t)(pid >> 8);
+            reply_ng(CMD_PM5_ICSD_STATUS, PM3_SUCCESS, dbg, sizeof(dbg));
+            break;
+        }
+#else
+        case CMD_PM5_ICSD_INIT:
+        case CMD_PM5_ICSD_RAW:
+        case CMD_PM5_ICSD_RD:
+        case CMD_PM5_ICSD_STATUS: {
+            reply_ng(packet->cmd, PM3_ENOTIMPL, NULL, 0);
+            break;
+        }
+#endif // WITH_ICSD
 #endif // PM5
         default: {
             Dbprintf("%s: 0x%04x", "unknown command:", packet->cmd);
@@ -4899,6 +5196,10 @@ void __attribute__((noreturn)) AppMain(void) {
     bwm_detect_and_init();   // probe BWM + apply charge config, off the pre-USB path
 #endif
 
+#ifdef PM5
+    ant_init();              // before any LF divisor can switch the antenna band
+#endif
+
 #ifdef WITH_BWM_FORWARD
     bwm_uart_init();         // AT32 UART4 <-> BWM app_com link; AFTER usb_enable()
     // Negotiate the link up from the boot baud; harmless no-op if the ESP is
@@ -4935,6 +5236,9 @@ void __attribute__((noreturn)) AppMain(void) {
 #endif
 #ifdef WITH_CEP
         cep_attach_poll();
+#endif
+#ifdef WITH_USB_HOST
+        cep_usb_host_poll();
 #endif
 #ifdef WITH_BWM_FORWARD
         bwm_fwd_tag_poll();

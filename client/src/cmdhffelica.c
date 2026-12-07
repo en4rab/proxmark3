@@ -47,6 +47,7 @@
 
 #define FELICA_BLK_NUMBER_RC    0x80
 #define FELICA_BLK_NUMBER_ID    0x82
+#define FELICA_BLK_NUMBER_D_ID  0x83
 #define FELICA_BLK_NUMBER_WCNT  0x90
 #define FELICA_BLK_NUMBER_MACA  0x91
 #define FELICA_BLK_NUMBER_STATE 0x92
@@ -2587,7 +2588,7 @@ static bool get_seac_response_data(const PacketResponseNG *resp, uint8_t command
     return true;
 }
 
-static int poll_seac(uint8_t selector, uint8_t *idm, uint8_t *ctx) {
+static int poll_seac(uint8_t selector, uint8_t *idm, uint8_t *ctx, uint32_t retries) {
     uint8_t poll_frame[FELICA_SEAC_POLL_FRAME_LEN] = {
         FELICA_SEAC_POLL_FRAME_LEN, FELICA_SEAC_POLLING_CMD, 0x01, 0x01, selector, FELICA_SEAC_POLL_TIME_SLOT,
     };
@@ -2595,7 +2596,7 @@ static int poll_seac(uint8_t selector, uint8_t *idm, uint8_t *ctx) {
 
     PacketResponseNG resp;
     int ret = send_felica_payload_with_retries(seac_flags, sizeof(poll_frame), poll_frame, false,
-                                               -1, FELICA_SEAC_POLL_TIMEOUT_MS, FELICA_SEAC_POLL_RETRY_COUNT,
+                                               -1, FELICA_SEAC_POLL_TIMEOUT_MS, retries,
                                                0, false, &resp, NULL);
     if (ret != PM3_SUCCESS) {
         return ret;
@@ -2648,10 +2649,11 @@ static int auth1_seac(uint8_t selector, const uint8_t *idm, const uint8_t *chall
     return PM3_SUCCESS;
 }
 
-int info_felica_seac(void) {
+// retries: poll attempts after the first, each one restarts the field
+int info_felica_seac(uint32_t retries) {
     uint8_t idm[FELICA_SEAC_IDM_LEN] = {0};
     uint8_t ctx[FELICA_SEAC_CTX_LEN] = {0};
-    int ret = poll_seac(0x01, idm, ctx);
+    int ret = poll_seac(0x01, idm, ctx, retries);
     if (ret != PM3_SUCCESS) {
         return ret;
     }
@@ -3248,7 +3250,7 @@ static int CmdHFFelicaInfo(const char *Cmd) {
     bool no_ic_optimizations = arg_get_lit(ctx, 2);
     CLIParserFree(ctx);
     int ret = info_felica(verbose, no_ic_optimizations);
-    return ret == PM3_SUCCESS ? ret : info_felica_seac();
+    return ret == PM3_SUCCESS ? ret : info_felica_seac(FELICA_SEAC_POLL_RETRY_COUNT);
 }
 
 static int CmdHFFelicaSeacAuth1(const char *Cmd) {
@@ -3289,7 +3291,7 @@ static int CmdHFFelicaSeacAuth1(const char *Cmd) {
     const uint8_t selector = selector_len == 0 ? 0x01 : selector_data[0];
     uint8_t idm[FELICA_SEAC_IDM_LEN] = {0};
     uint8_t seac_ctx[FELICA_SEAC_CTX_LEN] = {0};
-    ret = poll_seac(selector, idm, seac_ctx);
+    ret = poll_seac(selector, idm, seac_ctx, FELICA_SEAC_POLL_RETRY_COUNT);
     if (ret != PM3_SUCCESS) {
         PrintAndLogEx(ERR, "No SEAC card response for selector %02X", selector);
         return ret;
@@ -7264,6 +7266,7 @@ static int CmdHFFelicaDump(const char *Cmd) {
                   "hf felica dump --retry 5\n"
                   "hf felica dump --idm 11100910C11BC407\n"
                   "hf felica dump -f my-felica-dump\n"
+                  "hf felica dump --ns\n"
                   "hf felica dump --selftest");
     void *argtable[] = {
         arg_param_begin,
@@ -7271,6 +7274,7 @@ static int CmdHFFelicaDump(const char *Cmd) {
         arg_u64_0("r", "retry", "<dec>", "number of retries"),
         arg_str0(NULL, "idm", "<hex>", "use custom IDm"),
         arg_str0("f", "file", "<fn>", "Specify a filename for JSON dump file"),
+        arg_lit0(NULL, "ns", "no save to file"),
         arg_lit0(NULL, "no-ic-optimizations", "attempt all commands even if the IC is known not to support them"),
         arg_lit0(NULL, "selftest", "Run the transit parsers self tests and exit"),
         arg_param_end
@@ -7283,8 +7287,9 @@ static int CmdHFFelicaDump(const char *Cmd) {
     char filename[FILE_PATH_SIZE] = {0};
     int fnlen = 0;
     CLIParamStrToBuf(arg_get_str(ctx, 4), (uint8_t *)filename, FILE_PATH_SIZE, &fnlen);
-    bool no_ic_optimizations = arg_get_lit(ctx, 5);
-    bool selftest = arg_get_lit(ctx, 6);
+    bool nosave = arg_get_lit(ctx, 5);
+    bool no_ic_optimizations = arg_get_lit(ctx, 6);
+    bool selftest = arg_get_lit(ctx, 7);
     CLIParserFree(ctx);
     if (res) {
         return PM3_EINVARG;
@@ -7374,24 +7379,30 @@ static int CmdHFFelicaDump(const char *Cmd) {
         return final_ret;
     }
 
-    if (fnlen == 0) {
-        snprintf(filename, sizeof(filename), "hf-felica-%s-dump", sprint_hex_inrow(idm, sizeof(idm)));
-    }
-
     felica_dump_run_transit_parsers(dump_systems, dump_system_count);
 
-    json_t *root = felica_dump_systems_json(dump_systems, dump_system_count, &dump_metadata);
-    if (root == NULL) {
-        felica_dump_systems_free(dump_systems, dump_system_count);
-        return PM3_EMALLOC;
+    if (nosave) {
+        PrintAndLogEx(INFO, "Called with no save option");
+    } else {
+        if (fnlen == 0) {
+            snprintf(filename, sizeof(filename), "hf-felica-%s-dump", sprint_hex_inrow(idm, sizeof(idm)));
+        }
+
+        json_t *root = felica_dump_systems_json(dump_systems, dump_system_count, &dump_metadata);
+        if (root == NULL) {
+            felica_dump_systems_free(dump_systems, dump_system_count);
+            return PM3_EMALLOC;
+        }
+
+        int save_res = saveFileJSONroot(filename, root, JSON_INDENT(2), true);
+        json_decref(root);
+        if (save_res != PM3_SUCCESS) {
+            felica_dump_systems_free(dump_systems, dump_system_count);
+            return save_res;
+        }
     }
 
-    int save_res = saveFileJSONroot(filename, root, JSON_INDENT(2), true);
-    json_decref(root);
     felica_dump_systems_free(dump_systems, dump_system_count);
-    if (save_res != PM3_SUCCESS) {
-        return save_res;
-    }
 
     const uint64_t dump_duration_ms = msclock() - dump_started_ms;
     PrintAndLogEx(SUCCESS, "Card dump complete in %" PRIu64 ".%03" PRIu64 " seconds. Dumped %u/%u system(s), discovered %" PRIu32 " node(s), visited %" PRIu32 " service(s), dumped %" PRIu32 " public service(s).",
@@ -7665,63 +7676,49 @@ static int CmdHFFelicaDumpServiceArea(const char *Cmd) {
 static int CmdHFFelicaSniff(const char *Cmd) {
     CLIParserContext *ctx;
     CLIParserInit(&ctx, "hf felica sniff",
-                  "Collect data from the field and save into command buffer.\n"
-                  "Buffer accessible from `hf felica list`",
+                  "Sniff the communication between reader and tag\n"
+                  "Use `hf felica list` to view collected data.",
                   "hf felica sniff\n"
-                  "hf felica sniff -s 10 -t 19"
+                  "hf felica sniff -s 10"
                  );
     void *argtable[] = {
         arg_param_begin,
-        arg_u64_0("s", "samples", "<dec>", "samples to skip"),
-        arg_u64_0("t", "trig", "<dec>", "triggers to skip "),
+        arg_u64_0("s", "samples", "<dec>", "stop after this many frames (def 0 = no limit)"),
         arg_param_end
     };
     CLIExecWithReturn(ctx, Cmd, argtable, true);
 
     struct p {
         uint32_t samples;
-        uint32_t triggers;
     } PACKED payload;
 
-    payload.samples = arg_get_u32_def(ctx, 1, 10);
-    payload.triggers = arg_get_u32_def(ctx, 2, 5000);
+    payload.samples = arg_get_u32_def(ctx, 1, 0);
     CLIParserFree(ctx);
 
-    if (payload.samples > 9999) {
-        payload.samples = 9999;
-        PrintAndLogEx(INFO, "Too large samples to skip value, using max value 9999");
-    }
-
-    if (payload.triggers  > 9999) {
-        payload.triggers  = 9999;
-        PrintAndLogEx(INFO, "Too large trigger to skip value, using max value 9999");
-    }
-
-
-    PrintAndLogEx(INFO, "Sniff Felica,  getting first %" PRIu32 " frames, skipping after %" PRIu32 " triggers", payload.samples,   payload.triggers);
     PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " or " _GREEN_("<Enter>") " to abort sniffing");
     clearCommandBuffer();
     SendCommandNG(CMD_HF_FELICA_SNIFF, (uint8_t *)&payload, sizeof(payload));
+
     PacketResponseNG resp;
 
-    for (;;) {
-        if (kbd_enter_pressed()) {
-            SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
-            PrintAndLogEx(DEBUG, "\naborted via keyboard!");
-            msleep(300);
-            break;
-        }
+    bool keypress = kbd_enter_pressed();
+    while (keypress == false) {
+        keypress = kbd_enter_pressed();
 
-        if (WaitForResponseTimeout(CMD_HF_FELICA_SNIFF, &resp, 1000)) {
-            if (resp.status == PM3_EOPABORTED) {
-                PrintAndLogEx(DEBUG, "Button pressed, user aborted");
-                break;
-            }
+        if (WaitForResponseTimeout(CMD_HF_FELICA_SNIFF, &resp, 500)) {
+            break;
         }
     }
 
-    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf felica list") "` to view");
+    if (keypress) {
+        // inform device to break the sniff loop since client has exited
+        SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
+        WaitForResponse(CMD_HF_FELICA_SNIFF, &resp);
+    }
+
     PrintAndLogEx(INFO, "Done!");
+    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf felica list") "` to view captured tracelog");
+    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("trace save -h") "` to save tracelog for later analysing");
     return PM3_SUCCESS;
 }
 
@@ -8593,51 +8590,149 @@ static int CmdHFFelicaSim(const char *Cmd) {
     return ret;
 }
 
-// uid  hex
+// Lite-S service node over the shared Lite-S memory: user blocks, ID and D_ID
+static int felica_sim_lite_add_service(felica_sim_model_builder_t *builder, size_t system_index, uint16_t service_code_le) {
+    // NDEF attribute block: ver 1.0, Nbr 4, Nbw 1, Nmaxb 13, RW, Ln 0
+    static const uint8_t ndef_attr[FELICA_BLK_SIZE] = {
+        0x10, 0x04, 0x01, 0x00, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x23
+    };
+
+    const felica_sim_system_record_t *system = &builder->systems[system_index];
+    felica_sim_node_record_t node = {
+        .system_index = (uint16_t)system_index,
+        .node_code_le = service_code_le,
+        .end_code_le = 0,
+        .first_block = (uint16_t)builder->block_count,
+        .block_count = 0,
+        .des_key_version_le = 0xFFFFU,
+        .aes_key_version_le = 0xFFFFU,
+        .flags = FELICA_SIM_NODE_TYPE_SERVICE,
+        .reserved = 0,
+    };
+
+    size_t node_index = 0;
+    int ret = felica_sim_builder_add_node(builder, &node, &node_index);
+    if (ret != PM3_SUCCESS) {
+        return ret;
+    }
+
+    for (uint16_t blk = 0; blk <= FELICA_BLK_NUMBER_D_ID; blk++) {
+        if (blk > 0x0D && blk != FELICA_BLK_NUMBER_ID && blk != FELICA_BLK_NUMBER_D_ID) {
+            continue;
+        }
+
+        felica_sim_block_record_t block = {
+            .node_index = (uint16_t)node_index,
+            .block_number = blk,
+            .data = {0},
+        };
+
+        if (blk == 0) {
+            memcpy(block.data, ndef_attr, sizeof(block.data));
+        } else if (blk == FELICA_BLK_NUMBER_ID) {
+            memcpy(block.data, system->idm, sizeof(system->idm));
+        } else if (blk == FELICA_BLK_NUMBER_D_ID) {
+            memcpy(block.data, system->idm, sizeof(system->idm));
+            memcpy(block.data + FELICA_BLK_HALF, system->pmm, sizeof(system->pmm));
+        }
+
+        ret = felica_sim_builder_add_block(builder, &block);
+        if (ret != PM3_SUCCESS) {
+            return ret;
+        }
+        builder->nodes[node_index].block_count++;
+    }
+
+    builder->systems[system_index].node_count++;
+    return PM3_SUCCESS;
+}
+
+// empty NDEF formatted Lite-S, answers polling for 88B4 and 12FC
+static int felica_sim_lite_model(const uint8_t *idm, felica_sim_model_t *model_out) {
+    static const uint8_t lite_pmm[8] = {0x00, 0xF1, 0x00, 0x00, 0x00, 0x01, 0x43, 0x00};
+    static const uint16_t system_codes[] = {FELICA_SYSTEM_CODE_FELICA_LITE, FELICA_SYSTEM_CODE_NFC_TYPE3};
+
+    felica_sim_model_builder_t builder = {0};
+    int ret = PM3_SUCCESS;
+
+    for (size_t i = 0; i < ARRAYLEN(system_codes); i++) {
+        felica_sim_system_record_t system = {
+            .system_code = system_codes[i],
+            .idm = {0},
+            .pmm = {0},
+            .encryption_identifier = 0,
+            .reserved = 0,
+            .first_node = (uint16_t)builder.node_count,
+            .node_count = 0,
+        };
+        memcpy(system.idm, idm, sizeof(system.idm));
+        memcpy(system.pmm, lite_pmm, sizeof(system.pmm));
+
+        size_t system_index = 0;
+        ret = felica_sim_builder_add_system(&builder, &system, &system_index);
+        if (ret != PM3_SUCCESS) {
+            break;
+        }
+
+        ret = felica_sim_lite_add_service(&builder, system_index, FELICA_LITE_NDEF_SERVICE_CODE_LE);
+        if (ret != PM3_SUCCESS) {
+            break;
+        }
+
+        ret = felica_sim_lite_add_service(&builder, system_index, FELICA_LITE_PRIMARY_SERVICE_CODE_LE);
+        if (ret != PM3_SUCCESS) {
+            break;
+        }
+    }
+
+    if (ret == PM3_SUCCESS) {
+        ret = felica_sim_model_finalize(&builder, model_out);
+    }
+
+    felica_sim_builder_free(&builder);
+    return ret;
+}
+
 static int CmdHFFelicaSimLite(const char *Cmd) {
     CLIParserContext *ctx;
     CLIParserInit(&ctx, "hf felica litesim",
-                  "Emulating ISO/18092 FeliCa Lite tag",
+                  "Emulate an empty NDEF formatted FeliCa Lite-S card.\n"
+                  "Runs on the `hf felica sim` engine, answers polling for system code 88B4 and 12FC.",
                   "hf felica litesim -u 1122334455667788"
                  );
     void *argtable[] = {
         arg_param_begin,
-        arg_str1("u", "uid", "<hex>", "UID/NDEF2 8 hex bytes"),
+        arg_str1("u", "uid", "<hex>", "IDm, 8 hex bytes"),
         arg_param_end
     };
     CLIExecWithReturn(ctx, Cmd, argtable, false);
-    int uid_len = 0;
-    struct p {
-        uint8_t uid[8];
-    } PACKED payload;
-    CLIGetHexWithReturn(ctx, 1, payload.uid, &uid_len);
+    uint8_t idm[8] = {0};
+    int idm_len = 0;
+    CLIGetHexWithReturn(ctx, 1, idm, &idm_len);
     CLIParserFree(ctx);
 
-    PrintAndLogEx(NORMAL, "");
-    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " or " _GREEN_("<Enter>") " to abort simulation");
-
-    clearCommandBuffer();
-    SendCommandNG(CMD_HF_FELICALITE_SIMULATE, payload.uid, sizeof(payload));
-    PacketResponseNG resp;
-
-    for (;;) {
-        if (kbd_enter_pressed()) {
-            SendCommandNG(CMD_BREAK_LOOP, NULL, 0);
-            PrintAndLogEx(DEBUG, "\naborted via keyboard!");
-            msleep(300);
-            break;
-        }
-
-        if (WaitForResponseTimeout(CMD_HF_FELICALITE_SIMULATE, &resp, 1000)) {
-            if (resp.status == PM3_EOPABORTED) {
-                PrintAndLogEx(DEBUG, "Button pressed, user aborted");
-                break;
-            }
-        }
+    if (idm_len != sizeof(idm)) {
+        PrintAndLogEx(ERR, "IDm must be 8 hex bytes");
+        return PM3_EINVARG;
     }
 
+    felica_sim_model_t model = {0};
+    int ret = felica_sim_lite_model(idm, &model);
+    if (ret != PM3_SUCCESS) {
+        PrintAndLogEx(ERR, "Unable to build FeliCa Lite-S model");
+        return ret;
+    }
+
+    PrintAndLogEx(INFO, "FeliCa Lite-S IDm.. " _YELLOW_("%s"), sprint_hex_inrow(idm, sizeof(idm)));
+
+    ret = felica_sim_upload_model(&model);
+    if (ret == PM3_SUCCESS) {
+        ret = felica_sim_start(&model, FELICA_SIM_RWE_ERROR_LOCATION_MASK);
+    }
+
+    felica_sim_model_free(&model);
     PrintAndLogEx(INFO, "Done!");
-    return PM3_SUCCESS;
+    return ret;
 }
 
 static int felica_make_block_list(uint16_t *out, const uint8_t *blk_numbers, const size_t length) {
@@ -9668,7 +9763,7 @@ static command_t CommandTable[] = {
     //{"writev2",       CmdHFFelicaNotImplementedYet,     IfPm3Felica,     "write Block Data to authentication-required Service."},
     //{"uprandomid",    CmdHFFelicaNotImplementedYet,     IfPm3Felica,     "update Random ID (IDr)."},
     {"-----------",     CmdHelp,                          AlwaysAvailable, "----------------------- " _CYAN_("FeliCa Light") " -----------------------"},
-    {"litesim",         CmdHFFelicaSimLite,               IfPm3Felica,     "Emulating ISO/18092 FeliCa Lite tag"},
+    {"litesim",         CmdHFFelicaSimLite,               IfPm3Felica,     "Emulate empty NDEF FeliCa Lite-S tag"},
     {"liteauth",        CmdHFFelicaAuthenticationLite,    IfPm3Felica,     "authenticate a card."},
     {"litedump",        CmdHFFelicaDumpLite,              IfPm3Felica,     "Wait for and try dumping FelicaLite"},
     {NULL, NULL, NULL, NULL}

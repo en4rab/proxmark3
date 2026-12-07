@@ -132,6 +132,10 @@ bool IfPm5(void) {
     return g_pm3_capabilities.is_pm5;
 }
 
+bool IfPm3(void) {
+    return (IfPm5() == false);
+}
+
 bool IfPm5StdAnt(void) {
     if (IfPm3Present() == false)
         return false;
@@ -142,6 +146,12 @@ bool IfBwm(void) {
     if (IfPm3Present() == false)
         return false;
     return g_pm3_capabilities.compiled_with_bwm;
+}
+
+bool IfCep(void) {
+    if (IfPm3Present() == false)
+        return false;
+    return g_pm3_capabilities.compiled_with_cep;
 }
 
 bool IfFpgaFlash(void) {

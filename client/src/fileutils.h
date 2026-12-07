@@ -323,6 +323,30 @@ int saveFileEx(const char *preferredName, const char *suffix, const void *data, 
  */
 int saveFileTXT(const char *preferredName, const char *suffix, const void *data, size_t datalen, savePaths_t e_save_path);
 
+// One 8-bit sample on one named signal of a VCD waveform.
+typedef struct {
+    uint64_t ns;   // timestamp, nanoseconds, non-decreasing across the array
+    uint8_t chan;  // index into chan_names[] passed to saveFileVCD()
+    uint8_t value; // 8-bit vector value
+} vcd_sample_t;
+
+/**
+ * @brief Utility function to save a set of timestamped 8-bit samples as a VCD
+ * file (PulseView, GTKWave, ...). This method takes a preferred name, but if
+ * that file already exists, it tries with another name until it finds
+ * something suitable. E.g. dumpdata-15.vcd
+ *
+ * @param preferredName
+ * @param scope the VCD $scope module name, e.g. "cep"
+ * @param chan_names signal names, one per channel index used in samples[].chan
+ * @param n_chan number of entries in chan_names (max 26)
+ * @param samples the samples, in non-decreasing timestamp order
+ * @param n number of entries in samples
+ * @return 0 for ok, 1 for failz
+ */
+int saveFileVCD(const char *preferredName, const char *scope, const char **chan_names, uint8_t n_chan,
+                const vcd_sample_t *samples, uint32_t n);
+
 /** STUB
  * @brief Utility function to save JSON data to a file. This method takes a preferred name, but if that
  * file already exists, it tries with another name until it finds something suitable.
@@ -386,6 +410,15 @@ int createMfcKeyDump(const char *preferredName, uint8_t sectorsCnt, const sector
 */
 int loadFile_safe(const char *preferredName, const char *suffix, void **pdata, size_t *datalen);
 int loadFile_safeEx(const char *preferredName, const char *suffix, void **pdata, size_t *datalen, bool verbose);
+
+/**
+ * @brief Check data against the hash in a sha512sum style file, prints the integrity status
+ * @param sha512filename the .sha512.txt file
+ * @param data the data to check
+ * @param datalen length of the data
+ * @return PM3_SUCCESS if the hash matches
+ */
+int checkFileSHA512(const char *sha512filename, uint8_t *data, size_t datalen);
 
 /**
  * @brief Utility function to load a text file. This method takes a preferred name.
@@ -538,6 +571,17 @@ int convert_mfu_dump_format(uint8_t **dump, size_t *dumplen, bool verbose);
  * @return PM3_SUCCESS for ok, PM3_ESOFT for an unrecognised length
 */
 int convert_15_dump_format(uint8_t **dump, size_t *dumplen, bool verbose);
+
+/**
+ * @brief Convert a Topaz dump to a topaz_tag_t followed by its dynamic memory, as the json loader fills it.
+ * A .bin or an .eml holds the memory alone, or a topaz_tag_t saved as it is.
+ * @param dump pointer to loaded dump, replaced on conversion
+ * @param dumplen the number of bytes loaded, updated on conversion
+ * @param has_hr set to whether the dump held HR0 HR1, may be NULL
+ * @param verbose - extra debug output
+ * @return PM3_SUCCESS for ok, PM3_ESOFT for an unrecognised length
+*/
+int convert_topaz_dump_format(uint8_t **dump, size_t *dumplen, bool *has_hr, bool verbose);
 mfu_df_e detect_mfu_dump_format(uint8_t **dump, bool verbose);
 int detect_nfc_dump_format(const char *preferredName, nfc_df_e *dump_type, bool verbose);
 

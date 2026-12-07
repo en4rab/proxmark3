@@ -21,6 +21,7 @@
 
 #include <dirent.h>
 #include <ctype.h>
+#include <stddef.h>
 
 #include "pm3_cmd.h"
 #include "commonutil.h"
@@ -30,6 +31,7 @@
 #include "iclass_cmd.h"
 #include "iso15.h"
 #include "hitag.h"
+#include "crypto/libpcrypto.h"  // sha512hash
 
 #ifdef _WIN32
 #include "scandir.h"
@@ -604,6 +606,61 @@ int saveFileTXT(const char *preferredName, const char *suffix, const void *data,
     fflush(f);
     fclose(f);
     PrintAndLogEx(SUCCESS, "Saved " _YELLOW_("%zu") " bytes to text file `" _YELLOW_("%s") "`", datalen, fileName);
+    free(fileName);
+    return PM3_SUCCESS;
+}
+
+int saveFileVCD(const char *preferredName, const char *scope, const char **chan_names, uint8_t n_chan,
+                const vcd_sample_t *samples, uint32_t n) {
+    if (samples == NULL || n == 0 || chan_names == NULL || n_chan == 0 || n_chan > 26) {
+        return PM3_EINVARG;
+    }
+
+    char *fileName = newfilenamemcopyEx(preferredName, ".vcd", spTrace);
+    if (fileName == NULL) {
+        return PM3_EMALLOC;
+    }
+
+    FILE *f = fopen(fileName, "w");
+    if (f == NULL) {
+        PrintAndLogEx(WARNING, "file not found or locked `" _YELLOW_("%s") "`", fileName);
+        free(fileName);
+        return PM3_EFILE;
+    }
+
+    fprintf(f, "$date today $end\n");
+    fprintf(f, "$timescale 1 ns $end\n");
+    fprintf(f, "$scope module %s $end\n", scope);
+    for (uint8_t i = 0; i < n_chan; i++) {
+        fprintf(f, "$var wire 8 %c %s $end\n", (char)('a' + i), chan_names[i]);
+    }
+    fprintf(f, "$upscope $end\n");
+    fprintf(f, "$enddefinitions $end\n");
+    fprintf(f, "$dumpvars\n");
+    for (uint8_t i = 0; i < n_chan; i++) {
+        fprintf(f, "bz %c\n", (char)('a' + i));
+    }
+    fprintf(f, "$end\n");
+
+    for (uint32_t i = 0; i < n; i++) {
+        if (samples[i].chan >= n_chan) {
+            continue;
+        }
+        fprintf(f, "#%" PRIu64 "\n", samples[i].ns);
+        // 8-bit vector, MSB first.
+        fputc('b', f);
+        for (int bit = 7; bit >= 0; bit--) {
+            fputc((samples[i].value >> bit) & 1 ? '1' : '0', f);
+        }
+        fprintf(f, " %c\n", (char)('a' + samples[i].chan));
+    }
+
+    if (fclose(f) != 0) {
+        PrintAndLogEx(FAILED, "error, can't save the file `" _YELLOW_("%s") "`", fileName);
+        free(fileName);
+        return PM3_EFILE;
+    }
+    PrintAndLogEx(SUCCESS, "Saved " _YELLOW_("%u") " samples to VCD file `" _YELLOW_("%s") "` (view in PulseView/GTKWave)", n, fileName);
     free(fileName);
     return PM3_SUCCESS;
 }
@@ -1629,22 +1686,24 @@ int prepareJSON(json_t *root, JSONFileType ftype, uint8_t *data, size_t datalen,
             (*callback)(root);
             break;
         }
+        // The memory of a Topaz tag. HR0 HR1 are not in it, the caller supplies
+        // them through the save callback, see pm3_save_dump_cb().
         case jsfTopaz: {
-            topaz_tag_t *tag = (topaz_tag_t *)(void *) data;
-            JsonSaveStr(root, "FileType", "topaz");
-            JsonSaveBufAsHexCompact(root, "$.Card.UID", tag->uid, sizeof(tag->uid));
-            JsonSaveBufAsHexCompact(root, "$.Card.H0R1", tag->HR01, sizeof(tag->HR01));
-            JsonSaveBufAsHexCompact(root, "$.Card.Size", (uint8_t *) & (tag->size), 2);
-
-            for (size_t i = 0; i < TOPAZ_STATIC_MEMORY / 8; i++) {
-                snprintf(path, sizeof(path), "$.blocks.%zu", i);
-                JsonSaveBufAsHexCompact(root, path, &tag->data_blocks[i][0], TOPAZ_BLOCK_SIZE);
+            if ((datalen < TOPAZ_STATIC_MEMORY) || (datalen % TOPAZ_BLOCK_SIZE)) {
+                return PM3_EINVARG;
             }
 
-            // ICEMAN todo:  add dynamic memory.
-            // uint16_z Size
-            // uint8_t *dynamic_memory;
+            JsonSaveStr(root, "FileType", "topaz");
+            // UID0 - UID6, the first 7 bytes of block 0
+            JsonSaveBufAsHexCompact(root, "$.Card.UID", data, 7);
+            // two bytes, little endian, as it has always been written
+            uint8_t size[2] = { (uint8_t)(datalen & 0xFF), (uint8_t)((datalen >> 8) & 0xFF) };
+            JsonSaveBufAsHexCompact(root, "$.Card.Size", size, sizeof(size));
 
+            for (size_t i = 0; i < datalen / TOPAZ_BLOCK_SIZE; i++) {
+                snprintf(path, sizeof(path), "$.blocks.%zu", i);
+                JsonSaveBufAsHexCompact(root, path, data + (i * TOPAZ_BLOCK_SIZE), TOPAZ_BLOCK_SIZE);
+            }
             break;
         }
         case jsfLto: {
@@ -1735,6 +1794,11 @@ int prepareJSON(json_t *root, JSONFileType ftype, uint8_t *data, size_t datalen,
         case jsfLegic:
         default:
             break;
+    }
+
+    // the fields the dump does not hold, see pm3_save_dump_cb(). jsfCustom has called it already
+    if ((callback != NULL) && (ftype != jsfCustom)) {
+        (*callback)(root);
     }
     return PM3_SUCCESS;
 }
@@ -1989,6 +2053,53 @@ int loadFile_safeEx(const char *preferredName, const char *suffix, void **pdata,
     return PM3_SUCCESS;
 }
 
+int checkFileSHA512(const char *sha512filename, uint8_t *data, size_t datalen) {
+
+    const char *err = NULL;
+    int res = PM3_ESOFT;
+    char *hashstring = NULL;
+    size_t sha512_size = 0;
+
+    // silent search, the status line below reports a missing file
+    char *sha512path = NULL;
+    if ((searchFile(&sha512path, RESOURCES_SUBDIR, sha512filename, "", true) != PM3_SUCCESS) ||
+            (loadFile_safeEx(sha512path, "", (void **)&hashstring, &sha512_size, false) != PM3_SUCCESS)) {
+        err = "SHA-512 file not found or locked.";
+        res = PM3_EFILE;
+    } else if (sha512_size < 128) {
+        err = "SHA-512 file wrong size";
+    } else {
+        // sha512sum format, the hash is the first 128 chars
+        char hexstr[129] = {0};
+        memcpy(hexstr, hashstring, 128);
+
+        int hash1n = 0;
+        uint8_t hash_1[64] = {0};
+        uint8_t hash_2[64] = {0};
+        if (param_gethex_ex(hexstr, 0, hash_1, &hash1n) || (hash1n != 128)) {
+            err = "Couldn't read SHA-512 file, expected 128 hex chars";
+        } else if (sha512hash(data, datalen, hash_2)) {
+            err = "Couldn't calculate SHA-512 of firmware";
+        } else if (memcmp(hash_1, hash_2, sizeof(hash_2)) == 0) {
+            res = PM3_SUCCESS;
+        }
+    }
+    free(sha512path);
+    free(hashstring);
+
+    if (res == PM3_SUCCESS) {
+        PrintAndLogEx(INFO, "Checking integrity  " _YELLOW_("%s") " ( " _GREEN_("ok") " )", sha512filename);
+        return PM3_SUCCESS;
+    }
+
+    PrintAndLogEx(INFO, "Checking integrity  " _YELLOW_("%s") " ( " _RED_("fail") " )", sha512filename);
+    // a hash mismatch needs no reason, the fail says it
+    if (err) {
+        PrintAndLogEx(FAILED, "%s", err);
+    }
+    return res;
+}
+
 int loadFile_TXTsafe(const char *preferredName, const char *suffix, void **pdata, size_t *datalen, bool verbose) {
 
     char *path;
@@ -2042,7 +2153,8 @@ int loadFile_TXTsafe(const char *preferredName, const char *suffix, void **pdata
     return PM3_SUCCESS;
 }
 
-int loadFileEML_safe(const char *preferredName, void **pdata, size_t *datalen) {
+// Loads a text file of hex lines, skipping lines that start with skip_char.
+static int load_hex_text_safe(const char *preferredName, char skip_char, const char *label, void **pdata, size_t *datalen) {
     char *path;
     int res = searchFile(&path, RESOURCES_SUBDIR, preferredName, "", false);
     if (res != PM3_SUCCESS) {
@@ -2094,10 +2206,12 @@ int loadFileEML_safe(const char *preferredName, void **pdata, size_t *datalen) {
 
             fclose(f);
             PrintAndLogEx(FAILED, "file reading error");
+            free(*pdata);
+            *pdata = NULL;
             return PM3_EFILE;
         }
 
-        if (line[0] == '#')
+        if (line[0] == skip_char)
             continue;
 
         str_cleanrn(line, sizeof(line));
@@ -2111,8 +2225,14 @@ int loadFileEML_safe(const char *preferredName, void **pdata, size_t *datalen) {
         }
     }
     fclose(f);
-    PrintAndLogEx(SUCCESS, "Loaded " _YELLOW_("%zu") " bytes from text file `" _YELLOW_("%s") "`", counter, preferredName);
+    PrintAndLogEx(SUCCESS, "Loaded " _YELLOW_("%zu") " bytes from %s file `" _YELLOW_("%s") "`", counter, label, preferredName);
 
+    // a line that is not hex fails the load, and the caller gets no buffer
+    if (retval != PM3_SUCCESS) {
+        free(*pdata);
+        *pdata = NULL;
+        return retval;
+    }
 
     uint8_t *newdump = realloc(*pdata, counter);
     if (newdump == NULL) {
@@ -2128,6 +2248,15 @@ int loadFileEML_safe(const char *preferredName, void **pdata, size_t *datalen) {
         *datalen = counter;
 
     return retval;
+}
+
+int loadFileEML_safe(const char *preferredName, void **pdata, size_t *datalen) {
+    return load_hex_text_safe(preferredName, '#', "text", pdata, datalen);
+}
+
+int loadFileMCT_safe(const char *preferredName, void **pdata, size_t *datalen) {
+    // skip lines like "+Sector:"
+    return load_hex_text_safe(preferredName, '+', "MCT", pdata, datalen);
 }
 
 // Convert a run of "XX XX XX ..." hex text into bytes.
@@ -2518,95 +2647,6 @@ int loadFileNFC_safe(const char *preferredName, void *data, size_t maxdatalen, s
 
     fclose(f);
     PrintAndLogEx(SUCCESS, "Loaded " _YELLOW_("%zu") " bytes from NFC file `" _YELLOW_("%s") "`", *datalen, preferredName);
-    return retval;
-}
-
-int loadFileMCT_safe(const char *preferredName, void **pdata, size_t *datalen) {
-    char *path;
-    int res = searchFile(&path, RESOURCES_SUBDIR, preferredName, "", false);
-    if (res != PM3_SUCCESS) {
-        return PM3_EFILE;
-    }
-
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        PrintAndLogEx(WARNING, "file not found or locked `" _YELLOW_("%s") "`", path);
-        free(path);
-        return PM3_EFILE;
-    }
-    free(path);
-
-    // get filesize in order to malloc memory
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (fsize <= 0) {
-        PrintAndLogEx(FAILED, "error, when getting filesize");
-        fclose(f);
-        return PM3_EFILE;
-    }
-
-    *pdata = calloc(fsize, sizeof(uint8_t));
-    if (*pdata == NULL) {
-        PrintAndLogEx(WARNING, "Failed to allocate memory");
-        fclose(f);
-        return PM3_EMALLOC;
-    }
-
-    // 128 + 2 newline chars + 1 null terminator
-    char line[131];
-    memset(line, 0, sizeof(line));
-    uint8_t buf[64] = {0x00};
-    size_t counter = 0;
-    int retval = PM3_SUCCESS, hexlen = 0;
-
-    uint8_t *tmp = (uint8_t *)*pdata;
-
-    while (!feof(f)) {
-
-        memset(line, 0, sizeof(line));
-
-        if (fgets(line, sizeof(line), f) == NULL) {
-            if (feof(f))
-                break;
-
-            fclose(f);
-            PrintAndLogEx(FAILED, "file reading error");
-            return PM3_EFILE;
-        }
-
-        // skip lines like "+Sector:"
-        if (line[0] == '+')
-            continue;
-
-        str_cleanrn(line, sizeof(line));
-
-        res = param_gethex_to_eol(line, 0, buf, sizeof(buf), &hexlen);
-        if (res == 0) {
-            memcpy(tmp + counter, buf, hexlen);
-            counter += hexlen;
-        } else {
-            retval = PM3_ESOFT;
-        }
-    }
-    fclose(f);
-    PrintAndLogEx(SUCCESS, "Loaded " _YELLOW_("%zu") " bytes from MCT file `" _YELLOW_("%s") "`", counter, preferredName);
-
-
-    uint8_t *newdump = realloc(*pdata, counter);
-    if (newdump == NULL) {
-        PrintAndLogEx(WARNING, "Failed to allocate memory");
-        free(*pdata);
-        *pdata = NULL;
-        return PM3_EMALLOC;
-    } else {
-        *pdata = newdump;
-    }
-
-    if (datalen)
-        *datalen = counter;
-
     return retval;
 }
 
@@ -3244,32 +3284,75 @@ int loadFileJSONex(const char *preferredName, void *data, size_t maxdatalen, siz
 
     if (!strcmp(ctype, "topaz")) {
 
-        JsonLoadBufAsHex(root, "$.Card.UID", udata.topaz->uid, sizeof(udata.topaz->uid), datalen);
-        JsonLoadBufAsHex(root, "$.Card.HR01", udata.topaz->HR01, sizeof(udata.topaz->HR01), datalen);
-        JsonLoadBufAsHex(root, "$.Card.Size", (uint8_t *) & (udata.topaz->size), 2, datalen);
+        // the reader fills a topaz_tag_t
+        if (maxdatalen < sizeof(topaz_tag_t)) {
+            PrintAndLogEx(ERR, "loadFileJSONex: maxdatalen=%zu, a topaz dump takes %zu -- exceeded maxdatalen", maxdatalen, sizeof(topaz_tag_t));
+            retval = PM3_EMALLOC;
+            goto out;
+        }
+
+        topaz_tag_t *tag = udata.topaz;
+        memset(tag, 0, sizeof(topaz_tag_t));
+
+        JsonLoadBufAsHex(root, "$.Card.UID", tag->uid, sizeof(tag->uid), &len);
+
+        // H0R1 is the key the writer uses
+        JsonLoadBufAsHex(root, "$.Card.H0R1", tag->HR01, sizeof(tag->HR01), &len);
+        if (len != sizeof(tag->HR01)) {
+            PrintAndLogEx(ERR, "loadFileJSONex: `" _YELLOW_("$.Card.H0R1") "` is missing");
+            retval = PM3_EFILE;
+            goto out;
+        }
+
+        uint8_t size[2] = {0};
+        JsonLoadBufAsHex(root, "$.Card.Size", size, sizeof(size), &len);
+        tag->size = (len == sizeof(size)) ? MemLeToUint2byte(size) : 0;
+
+        // the json of a dynamic memory tag written from its memory, as if it were
+        // a topaz_tag_t, came out shifted and has the size of no Topaz memory
+        if ((tag->size < TOPAZ_STATIC_MEMORY) || (tag->size % TOPAZ_BLOCK_SIZE)) {
+            PrintAndLogEx(ERR, "loadFileJSONex: `" _YELLOW_("$.Card.Size") "` is %u, not the size of a Topaz memory", tag->size);
+            PrintAndLogEx(HINT, "Hint: such a json of a dynamic memory tag is unusable, use its .bin");
+            retval = PM3_EFILE;
+            goto out;
+        }
+
+        // the dynamic memory, block 0x0F and up, follows the topaz_tag_t
+        size_t dynlen = tag->size - TOPAZ_STATIC_MEMORY;
+        if (maxdatalen < sizeof(topaz_tag_t) + dynlen) {
+            PrintAndLogEx(ERR, "loadFileJSONex: maxdatalen=%zu, a topaz dump takes %zu -- exceeded maxdatalen", maxdatalen, sizeof(topaz_tag_t) + dynlen);
+            retval = PM3_EMALLOC;
+            goto out;
+        }
+        uint8_t *dynamic = udata.bytes + sizeof(topaz_tag_t);
 
         size_t sptr = 0;
-        for (int i = 0; i < (TOPAZ_STATIC_MEMORY / 8); i++) {
+        for (int i = 0; i < (tag->size / TOPAZ_BLOCK_SIZE); i++) {
 
-            if (sptr + TOPAZ_BLOCK_SIZE > maxdatalen) {
-                PrintAndLogEx(ERR, "loadFileJSONex: maxdatalen=%zu (%04zx)   block (i)=%4d (%04x)   sptr=%zu (%04zx) -- exceeded maxdatalen", maxdatalen, maxdatalen, i, i, sptr, sptr);
-                retval = PM3_EMALLOC;
-                goto out;
+            uint8_t *block;
+            if (i < (TOPAZ_STATIC_MEMORY / TOPAZ_BLOCK_SIZE)) {
+                block = &tag->data_blocks[i][0];
+            } else {
+                block = &dynamic[(i * TOPAZ_BLOCK_SIZE) - TOPAZ_STATIC_MEMORY];
             }
 
             snprintf(blocks, sizeof(blocks), "$.blocks.%d", i);
-            JsonLoadBufAsHex(root, blocks, &udata.topaz->data_blocks[sptr][0], TOPAZ_BLOCK_SIZE, &len);
+            JsonLoadBufAsHex(root, blocks, block, TOPAZ_BLOCK_SIZE, &len);
             if (load_file_sanity(ctype, TOPAZ_BLOCK_SIZE, i, len) == false) {
                 break;
             }
 
             sptr += len;
-            // ICEMAN todo:  add dynamic memory.
-            // uint16_z Size
-            // uint8_t *dynamic_memory;
         }
 
-        *datalen += sptr;
+        if (sptr != tag->size) {
+            PrintAndLogEx(ERR, "loadFileJSONex: %zu bytes of blocks, `" _YELLOW_("$.Card.Size") "` says %u", sptr, tag->size);
+            retval = PM3_EFILE;
+            goto out;
+        }
+
+        // the topaz_tag_t, then the dynamic memory
+        *datalen = sizeof(topaz_tag_t) + dynlen;
         goto out;
     }
 
@@ -4132,6 +4215,7 @@ static int convert_plain_mfu_dump(uint8_t **dump, size_t *dumplen, bool verbose)
         PrintAndLogEx(SUCCESS, "Plain mfu dump format was converted to " _GREEN_("%d") " blocks", mfu->pages + 1);
     }
 
+    free(*dump);
     *dump = (uint8_t *)mfu;
     *dumplen += MFU_DUMP_PREFIX_LENGTH ;
     return PM3_SUCCESS;
@@ -4330,6 +4414,85 @@ int convert_15_dump_format(uint8_t **dump, size_t *dumplen, bool verbose) {
     return PM3_SUCCESS;
 }
 
+// a topaz_tag_t saved as it is, as the .bin of a static memory tag: 152 bytes
+// with 64 bit pointers, 140 with 32 bit ones. The fields before them are the same
+#define TOPAZ_TAG_BIN_LEN64     152
+#define TOPAZ_TAG_BIN_LEN32     140
+
+int convert_topaz_dump_format(uint8_t **dump, size_t *dumplen, bool *has_hr, bool verbose) {
+
+    if ((dump == NULL) || (*dump == NULL) || (dumplen == NULL)) {
+        return PM3_EINVARG;
+    }
+
+    bool hr_unused = false;
+    if (has_hr == NULL) {
+        has_hr = &hr_unused;
+    }
+    *has_hr = false;
+
+    size_t len = *dumplen;
+    const size_t head = offsetof(topaz_tag_t, dynamic_memory);
+
+    uint16_t size = 0;
+    if (len >= head) {
+        size = MemLeToUint2byte(*dump + offsetof(topaz_tag_t, size));
+    }
+    bool size_ok = (size >= TOPAZ_STATIC_MEMORY) && (size <= TOPAZ_DUMP_MAX_SIZE) && ((size % TOPAZ_BLOCK_SIZE) == 0);
+
+    // already a topaz_tag_t and its dynamic memory: a json, or a .bin of this client
+    if (size_ok && (len == sizeof(topaz_tag_t) + size - TOPAZ_STATIC_MEMORY)) {
+        // the pointers it was saved with mean nothing here
+        memset(*dump + head, 0, sizeof(topaz_tag_t) - head);
+        *has_hr = true;
+        if (verbose) {
+            PrintAndLogEx(INFO, "Topaz dump, " _YELLOW_("%u") " bytes of memory", size);
+        }
+        return PM3_SUCCESS;
+    }
+
+    const uint8_t *mem = *dump;
+    size_t memlen = len;
+    uint8_t hr01[2] = {0};
+
+    if ((size == TOPAZ_STATIC_MEMORY) && ((len == TOPAZ_TAG_BIN_LEN64) || (len == TOPAZ_TAG_BIN_LEN32))) {
+        // a topaz_tag_t of a client with the other pointer size
+        memcpy(hr01, *dump, sizeof(hr01));
+        mem = *dump + offsetof(topaz_tag_t, data_blocks);
+        memlen = TOPAZ_STATIC_MEMORY;
+        *has_hr = true;
+    } else if ((len < TOPAZ_STATIC_MEMORY) || (len > TOPAZ_DUMP_MAX_SIZE) || (len % TOPAZ_BLOCK_SIZE)) {
+        PrintAndLogEx(FAILED, "Unsupported Topaz dump length ( %zu bytes )", len);
+        PrintAndLogEx(HINT, "Hint: A Topaz memory is %u to %u bytes, in steps of %u",
+                      TOPAZ_STATIC_MEMORY, TOPAZ_DUMP_MAX_SIZE, TOPAZ_BLOCK_SIZE);
+        return PM3_ESOFT;
+    }
+
+    // the memory alone has no HR0 HR1, they stay zero
+    size_t newlen = sizeof(topaz_tag_t) + memlen - TOPAZ_STATIC_MEMORY;
+    uint8_t *conv = calloc(newlen, sizeof(uint8_t));
+    if (conv == NULL) {
+        PrintAndLogEx(WARNING, "Failed to allocate memory");
+        return PM3_EMALLOC;
+    }
+
+    topaz_tag_t *tag = (topaz_tag_t *)(void *)conv;
+    memcpy(tag->HR01, hr01, sizeof(tag->HR01));
+    memcpy(tag->uid, mem, sizeof(tag->uid));
+    tag->size = (uint16_t)memlen;
+    memcpy(tag->data_blocks, mem, TOPAZ_STATIC_MEMORY);
+    memcpy(conv + sizeof(topaz_tag_t), mem + TOPAZ_STATIC_MEMORY, memlen - TOPAZ_STATIC_MEMORY);
+
+    if (verbose) {
+        PrintAndLogEx(INFO, "Topaz dump of " _YELLOW_("%zu") " bytes, " _YELLOW_("%zu") " bytes of memory", len, memlen);
+    }
+
+    free(*dump);
+    *dump = conv;
+    *dumplen = newlen;
+    return PM3_SUCCESS;
+}
+
 static int filelist(const char *path, const char *ext, uint8_t last, bool tentative, uint8_t indent, uint16_t strip) {
     struct dirent **namelist;
     int n;
@@ -4353,22 +4516,30 @@ static int filelist(const char *path, const char *ext, uint8_t last, bool tentat
 
     PrintAndLogEx(NORMAL, "%s── "_GREEN_("%s"), last ? "└" : "├", &path[strip]);
 
+    int res = PM3_SUCCESS;
+    size_t path_len = strlen(path);
     for (int i = 0; i < n; i++) {
 
-        char tmp_fullpath[1024] = {0};
-        snprintf(tmp_fullpath, sizeof(tmp_fullpath), "%s%s", path, namelist[i]->d_name);
+        if (strcmp(namelist[i]->d_name, ".") == 0 || strcmp(namelist[i]->d_name, "..") == 0) {
+            continue;
+        }
 
-        if (path_is_directory(tmp_fullpath)) {
+        size_t name_len = strlen(namelist[i]->d_name);
+        char *fullpath = calloc(path_len + name_len + 2, sizeof(char));
+        if (fullpath == NULL) {
+            PrintAndLogEx(WARNING, "Failed to allocate memory");
+            res = PM3_EMALLOC;
+            break;
+        }
+        memcpy(fullpath, path, path_len);
+        memcpy(fullpath + path_len, namelist[i]->d_name, name_len + 1);
 
-            char newpath[1024];
-            if (strcmp(namelist[i]->d_name, ".") == 0 || strcmp(namelist[i]->d_name, "..") == 0)
-                continue;
+        if (path_is_directory(fullpath)) {
 
-            snprintf(newpath, sizeof(newpath), "%s", path);
-            strncat(newpath, namelist[i]->d_name, sizeof(newpath) - strlen(newpath) - 1);
-            strncat(newpath, "/", sizeof(newpath) - strlen(newpath) - 1);
+            fullpath[path_len + name_len] = '/';
+            fullpath[path_len + name_len + 1] = '\0';
 
-            filelist(newpath, ext, last + ((i == n - 1) << (indent + 1)), tentative, indent + 1, strlen(path));
+            filelist(fullpath, ext, last + ((i == n - 1) << (indent + 1)), tentative, indent + 1, path_len);
         } else {
 
             if ((ext == NULL) || ((str_endswith(namelist[i]->d_name, ext)))) {
@@ -4379,10 +4550,13 @@ static int filelist(const char *path, const char *ext, uint8_t last, bool tentat
                 PrintAndLogEx(NORMAL, "%s── %-21s", i == n - 1 ? "└" : "├", namelist[i]->d_name);
             }
         }
+        free(fullpath);
+    }
+    for (int i = 0; i < n; i++) {
         free(namelist[i]);
     }
     free(namelist);
-    return PM3_SUCCESS;
+    return res;
 }
 
 int searchAndList(const char *pm3dir, const char *ext) {

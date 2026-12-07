@@ -43,11 +43,14 @@ set(INC_DIRS
         ../common_arm
         ../common_arm/rssi
         ../common_arm/rgb
+        ../common_arm/ant
         ../common_arm/ticks
         ../common_arm/usb
         ../common_arm/flash_data
         ../common_arm/flash_code
         ../common_arm/gpio
+        ../common_arm/i2c
+        ../common_arm/smartcard
         ../common_arm/sys
         ../common_arm/fpga
         ../common_arm/wdt
@@ -64,10 +67,12 @@ if (PM5)
     set(SRC_WDT ../common_arm/wdt/wdt_hw_at32.c)
     set(SRC_RSSI ../common_arm/rssi/rssi_hw_at32.c)
     set(SRC_RGB ../common_arm/rgb/rgb_hw_at32.c)
+    set(SRC_ANT ../common_arm/ant/ant_hw_at32.c)
     set(SRC_SYS ../common_arm/sys/sys_hw_at32.c)
     set(SRC_FLASH_DATA ../common_arm/flash_data/flashmem_hw_at32.c)
     set(SRC_USB_CDC ../common_arm/usb/usb_cdc_at32.c)
     set(SRC_FPGA ../common_arm/fpga/fpga_hw_at32.c ../common_arm/fpga/fpga_gw_jtag.c)
+    set(SRC_SC_HW ../common_arm/smartcard/smartcard_hw_pm5.c)
     set(LDSCRIPT ${CMAKE_CURRENT_LIST_DIR}/ldscript.osimage.at32)
 else ()
     set(SRC_TICKS ../common_arm/ticks/ticks_hw_at91.c)
@@ -75,10 +80,12 @@ else ()
     set(SRC_WDT ../common_arm/wdt/wdt_hw_at91.c)
     set(SRC_RSSI ../common_arm/rssi/rssi_hw_at91.c)
     set(SRC_RGB "")
+    set(SRC_ANT "")
     set(SRC_SYS ../common_arm/sys/sys_hw_at91.c)
     set(SRC_FLASH_DATA ../common_arm/flash_data/flashmem_hw_at91.c)
     set(SRC_USB_CDC ../common_arm/usb/usb_cdc_at91.c)
     set(SRC_FPGA ../common_arm/fpga/fpga_hw_at91.c)
+    set(SRC_SC_HW ../common_arm/smartcard/smartcard_hw_rdv4.c)
     set(LDSCRIPT ${CMAKE_CURRENT_LIST_DIR}/ldscript.osimage.at91)
 endif ()
 
@@ -87,7 +94,9 @@ set(SRC_LF
         lfsampling.c
         pcf7931.c
         ../common/lfdemod.c
+        ../common/lfnedap.c
         lfadc.c
+        nedap.c
 )
 
 set(SRC_HF hfops.c)
@@ -103,6 +112,7 @@ set(SRC_ISO14443a
         mifarecmd.c
         epa.c
         mifaresim.c
+        topazsim.c
         sam_common.c
         sam_mfc.c
         sam_seos.c
@@ -135,7 +145,8 @@ set(SRC_CRC
 
 set(SRC_ICLASS
         iclass.c
-        optimized_cipherutils.c
+        ../common/iclass_legrec.c
+        ../common/bitstream.c
         optimized_ikeys.c
         optimized_elite.c
         optimized_cipher.c
@@ -176,7 +187,7 @@ else ()
 endif ()
 
 if ("${APP_CFLAGS}" MATCHES "WITH_SMARTCARD")
-    set(SRC_SMARTCARD i2c.c i2c_direct.c emvsim.c)
+    set(SRC_SMARTCARD smartcard.c emvsim.c ${SRC_SC_HW} ../common_arm/smartcard/smartcard_rate.c ../common_arm/smartcard/smartcard_atr.c)
 else ()
     set(SRC_SMARTCARD)
 endif ()
@@ -195,8 +206,28 @@ endif ()
 
 if ("${APP_CFLAGS}" MATCHES "WITH_CEP")
     set(SRC_CEP pm5_cep.c)
+    if ("${APP_CFLAGS}" MATCHES "WITH_CEP_LOGIC")
+        list(APPEND SRC_CEP pm5_cep_logic.c)
+    endif ()
 else ()
     set(SRC_CEP)
+endif ()
+
+# USB host on the side port, it does not need the CEP code
+if ("${APP_CFLAGS}" MATCHES "WITH_USB_HOST")
+    list(APPEND SRC_CEP pm5_cep_usb_host.c)
+endif ()
+
+# CC controller of the side port, read for the CEP link and the USB host
+if (SRC_CEP)
+    list(APPEND SRC_CEP pm5_cep_cc.c)
+endif ()
+
+# PM5 iCS Decoder, a device driver of the CEP USB host
+if (PM5 AND "${APP_CFLAGS}" MATCHES "WITH_ICSD")
+    set(SRC_PM5_USB_HOST_CDC pm5_usb_host_cdc.c)
+else ()
+    set(SRC_PM5_USB_HOST_CDC)
 endif ()
 
 # BWM charger (AW32001) + fuel gauge (BQ27427), incl. the optional low-batt beep
@@ -286,6 +317,7 @@ set(THUMBSRC
         ${SRC_FPC}
         ${SRC_BWM}
         ${SRC_CEP}
+        ${SRC_PM5_USB_HOST_CDC}
         ${SRC_HITAG}
         ${SRC_EM4x50}
         ${SRC_EM4x70}
@@ -312,10 +344,12 @@ set(THUMBSRC
         BigBuf.c
         ${SRC_RSSI}
         ${SRC_RGB}
+        ${SRC_ANT}
         ${SRC_TICKS}
         ${SRC_GPIO}
         ${SRC_WDT}
         ${SRC_SYS}
+        ../common_arm/i2c/i2c_core.c
         ../common_arm/rssi/rssi_core.c
         ../common_arm/ticks/ticks_core.c
         hfsnoop.c
@@ -326,8 +360,8 @@ set(THUMBSRC
 
 if (PM5)
     list(APPEND THUMBSRC startup_at32f435_437.s)
-    list(APPEND THUMBSRC i2c.c)
     list(APPEND THUMBSRC buzzer.c) # generic mainboard buzzer (QC self-test + BWM low-batt)
+    list(APPEND THUMBSRC ../common/rtttl.c) # rtttl parser
     list(APPEND THUMBSRC pm5_power.c) # low-power idle (core clock scaling + WFI)
     list(APPEND THUMBSRC at32_unit_test.c) # TODO DXL: AT32单元测试代码
 endif ()
@@ -541,7 +575,7 @@ add_custom_command(
 add_custom_command(
         OUTPUT ${DATA_BIN_Z}
         # COMMAND ${CMAKE_COMMAND} -E echo "[=] GEN(7) fullimage.data.bin.z"
-        COMMAND ${FPGA_COMPRESS_EXE} ${DATA_BIN} ${DATA_BIN_Z}
+        COMMAND ${FPGA_COMPRESS_EXE} -s ${DATA_BIN} ${DATA_BIN_Z}
         DEPENDS ${DATA_BIN}
         DEPENDS ${FPGA_COMPRESS_EXE} # Ensure host tool is built before running it.
         COMMENT "Call the 'fpga_compress' to compress '.data' section from 'fullimage.stage1.elf'"

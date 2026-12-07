@@ -21,6 +21,7 @@
 #include "dbprint.h"
 #include "pm3_cmd.h"
 #include "util.h" // nbytes
+#include "commonutil.h"  // sprint_bytes
 
 #define BIGBUF_ALIGN_BYTES (4)
 #define BIGBUF_ALIGN_MASK  (~(uint32_t)(BIGBUF_ALIGN_BYTES - 1))
@@ -207,11 +208,12 @@ void BigBuf_free_keep_EM(void) {
 }
 
 void BigBuf_print_status(void) {
+    char b[SPRINT_BYTES_LEN];
     DbpString(_CYAN_("Memory"));
-    Dbprintf("  BigBuf_size............. %d", s_bigbuf_size);
-    Dbprintf("  Available memory........ %d", s_bigbuf_hi);
-    Dbprintf("  Emulator memory......... %d ( %s )"
-             , CARD_MEMORY_SIZE
+    Dbprintf("  BigBuf_size............. %s", sprint_bytes(b, s_bigbuf_size));
+    Dbprintf("  Available memory........ %s", sprint_bytes(b, s_bigbuf_hi));
+    Dbprintf("  Emulator memory......... %s ( %s )"
+             , sprint_bytes(b, CARD_MEMORY_SIZE)
              , (s_emulator_memory != NULL) ? "in use" : "not allocated"
             );
     DbpString(_CYAN_("Tracing"));
@@ -376,12 +378,13 @@ int emlSet(const uint8_t *data, uint32_t offset, uint32_t length) {
         return PM3_EMALLOC;
     }
 
-    if (offset + length <= CARD_MEMORY_SIZE) {
+    // offset + length could wrap at 32 bits
+    if (offset <= CARD_MEMORY_SIZE && length <= CARD_MEMORY_SIZE - offset) {
         memcpy(mem + offset, data, length);
         return PM3_SUCCESS;
     }
 
-    Dbprintf("Error, trying to set memory outside of bounds! " _RED_("%d") " > %d", (offset + length), CARD_MEMORY_SIZE);
+    Dbprintf("Error, trying to set memory outside of bounds! offset " _RED_("%u") " length " _RED_("%u") " > %d", offset, length, CARD_MEMORY_SIZE);
     return PM3_EOUTOFBOUND;
 }
 
@@ -391,12 +394,13 @@ int emlGet(uint8_t *out, uint32_t offset, uint32_t length) {
         return PM3_EMALLOC;
     }
 
-    if (offset + length <= CARD_MEMORY_SIZE) {
+    // offset + length could wrap at 32 bits
+    if (offset <= CARD_MEMORY_SIZE && length <= CARD_MEMORY_SIZE - offset) {
         memcpy(out, mem + offset, length);
         return PM3_SUCCESS;
     }
 
-    Dbprintf("Error, trying to read memory outside of bounds! " _RED_("%d") " > %d", (offset + length), CARD_MEMORY_SIZE);
+    Dbprintf("Error, trying to read memory outside of bounds! offset " _RED_("%u") " length " _RED_("%u") " > %d", offset, length, CARD_MEMORY_SIZE);
     return PM3_EOUTOFBOUND;
 }
 
